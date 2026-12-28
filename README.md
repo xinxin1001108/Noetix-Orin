@@ -1,12 +1,14 @@
 # Noetix-Orin（Qianshuo·Wang）· 毕设答辩助手
 
-> 基于大模型的毕业设计答辩辅助系统 · Thesis Defense Assistant
+> 扬声器回路录音 + 本地 Whisper 转写 + 用户 API 流式作答 · 照着念就能答
 
-上传毕业设计答辩所需的 **PPT / PDF / Word** 材料，由 OpenAI 兼容大模型基于材料内容流式生成答辩稿、模拟评委追问与参考回答，并标注引用的文件与页码。
+本项目基于 [bitshowmaker-rgb/InterviewPracticeDesktop](https://github.com/bitshowmaker-rgb/InterviewPracticeDesktop) 改造，完整保留「**WASAPI 扬声器回路录音 + 本地 Whisper 离线中文转写 + OpenAI 兼容大模型 SSE 流式回答**」核心链路，并把场景从求职面试切换为**本科毕业设计答辩**：
 
-**详细配置教程见：[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**（含各服务商 API 地址、模型 ID、API Key 获取、本地 Ollama 部署与常见报错排查）。
+1. **听老师问**：Windows 本地代理采集默认扬声器播放的声音（线上答辩中老师说话，不采集麦克风），沿用参考项目的 16 kHz / 20 ms 端点检测与断句逻辑，由本地 Whisper 离线转写，**音频始终不出本机**。
+2. **给模型背景**：你提前上传的 **PPT / PDF / Word** 答辩材料，相当于参考项目中的「简历 + JD」，经页/节级解析与片段检索后注入提示词，让模型清楚你的毕设做了什么、结论依据在哪一页。
+3. **照着念**：转写的问题触发**用户配置的大模型 API**，流式生成 700 字以内的第一人称口语化回答并标注来源；答辩时只需照着屏幕念即可。另提供模拟评委、自述稿、逐页讲稿等考前演练模式。
 
-本项目基于 [bitshowmaker-rgb/InterviewPracticeDesktop](https://github.com/bitshowmaker-rgb/InterviewPracticeDesktop) 的架构与答题模板思路改造：保留「OpenAI 兼容 Chat Completions + SSE 流式输出 + 可配置模型与系统提示词 + 口语化答题规范 + 本地密钥保存」的设计，把「扬声器回路录音 + Whisper 转写」替换成「答辩文档上传 + 页/节级文本解析 + 片段检索」，场景从求职面试切换为本科毕业设计答辩。
+**详细配置教程见：[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**（含回环代理、服务商 API 地址、模型 ID、API Key 获取、本地 Ollama 部署与排错）。
 
 ---
 
@@ -14,6 +16,7 @@
 
 | 模块 | 说明 |
 |---|---|
+| 扬声器回路 + 本地 Whisper | 复刻参考项目：WASAPI 回路采集默认扬声器声音（不收麦克风）→ 20 ms 帧 RMS 端点检测 / 500 ms 静音断句 → 本地 Whisper 离线中文转写 → 自动调用你的模型 API 生成口述回答；另备麦克风、标签页音频、音频文件与浏览器/API 转写 |
 | 多格式材料解析 | `.pptx` 按幻灯片与演讲备注抽取；`.docx` 按段落抽取；`.pdf` 按页抽取；另支持 `.txt` / `.md`。解析结果可在线预览 |
 | 页码级片段检索 | 文档切片 + 中文 2-gram / 英文词元混合打分，把与问题最相关的片段注入提示词，回答附来源文件与页码 |
 | 六种答辩模式 | 模拟评委、自由提问、答辩自述稿（3/5/10 分钟）、PPT 逐页讲稿、质疑与薄弱点压力测试、材料结构化摘要 |
@@ -53,6 +56,20 @@ npm start
 
 > 提示：若服务商不支持 `response_format`，请关闭「JSON 输出模式」；若模型要求新参数名，请勾选「使用 max_completion_tokens」。
 
+**答辩现场流程（扬声器回路 + 本地 Whisper，推荐）**：
+
+```bash
+# 仅首次：安装本地回路采集与 Whisper 依赖
+pip install soundcard faster-whisper
+
+# 启动本地回环代理（模型可换 tiny / base / small / medium / large-v3-turbo）
+python tools/loopback_whisper.py --model small
+```
+
+然后：左侧上传答辩材料 → 顶部「实时听辨」（默认「扬声器回路 + 本地 Whisper」，界面会显示代理已连接）→ 播放老师提问 → 话音停顿后本地 Whisper 转写并自动调用你配置的大模型 API 流式生成回答 → **照着念即可**。可按需勾选「朗读参考回答」；识别有误差时直接改转写框后点「用这段文字生成回答」。
+
+> 国内下载 HuggingFace 模型慢时，可先执行 `set HF_ENDPOINT=https://hf-mirror.com`（PowerShell）再启动代理；GPU 机器可加 `--device cuda`。线下答辩无系统播放声音时，可切到「麦克风（线下）」。
+
 ---
 
 ## 目录结构
@@ -66,8 +83,9 @@ ThesisDefenseAssistant/
 │  ├─ prompts.js                 # 内置答辩教练系统提示词与 6 种任务提示词
 │  ├─ llm.js                     # OpenAI 兼容 SSE 客户端 + 演示模式生成器
 │  └─ store.js                   # 设置、文档与历史记录的本地 JSON 持久化
-├─ public/                       # 零构建前端（index.html / styles.css / app.js）
-├─ docs/CONFIGURATION.md         # 详细配置指南（服务商、密钥、Ollama、排错）
+├─ public/                       # 零构建前端（index.html / styles.css / app.js / listening.js）
+├─ tools/loopback_whisper.py     # Windows WASAPI 扬声器回路采集 + 本地 Whisper 转写代理
+├─ docs/CONFIGURATION.md         # 详细配置指南（回环代理、服务商、密钥、Ollama、排错）
 ├─ samples/                      # 可直接上传测试的 PPTX / DOCX / PDF 示例材料
 ├─ scripts/                      # 示例材料生成脚本
 ├─ tests/smoke-test.js           # 全链路冒烟测试
@@ -86,6 +104,8 @@ npm test
 
 - 上传文件、解析文本、API Key 与演练记录仅保存在本机 `data/` 目录，`.gitignore` 已排除该目录，不会随代码提交。
 - 只有在关闭演示模式发起问答时，与问题相关的材料摘录才会发送到你自己填写的模型服务。
+- 扬声器回路采集与 Whisper 转写全部在**本机完成**，音频不会离开本机，也不写入磁盘；只有转写后的文字与相关材料摘录会在你关闭演示模式发起回答时发送到你配置的模型 API。
+- 若切到麦克风 / 标签页音频的「API 转写」模式，音频片段会发送到你配置的 OpenAI 兼容转写接口；浏览器实时识别则使用 Chrome / Edge 内置识别。
 - 旧版二进制 `.doc` / `.ppt` 请先另存为 `.docx` / `.pptx`；扫描版图片 PDF 需先做 OCR，否则无法提取文字。
 - 系统提示词继承参考项目的答题规范：第一人称「我」、数字优先、不虚构经历/数据、引用标注来源；实际答辩前仍建议人工核对所有关键结论。
 

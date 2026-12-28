@@ -8,6 +8,7 @@ const { parseDocument, ALLOWED_EXTENSIONS } = require('./lib/parsers');
 const store = require('./lib/store');
 const { selectContext } = require('./lib/retrieval');
 const { streamAnswer, testConnection, MODE_META } = require('./lib/llm');
+const { transcribeAudio } = require('./lib/asr');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -23,9 +24,26 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_FILE_SIZE, files: 10 },
 });
+const audioUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 },
+});
+
+const listeningClients = new Set();
+const loopbackAgent = { online: false, model: '', backend: '', lastSeen: 0 };
+function publicAgentState() {
+  const online = loopbackAgent.online && Date.now() - loopbackAgent.lastSeen < 15000;
+  return { online, model: loopbackAgent.model || '', backend: loopbackAgent.backend || '' };
+}
 
 function sse(res, event, data) {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+function broadcastListening(event, data) {
+  for (const res of listeningClients) {
+    try { sse(res, event, data); } catch (_) { listeningClients.delete(res); }
+  }
 }
 
 app.get('/api/health', (req, res) => {
@@ -38,6 +56,12 @@ app.get('/api/health', (req, res) => {
     history: store.listHistory(200).length,
     mode: settings.demoMode ? 'demo' : 'llm',
     models: { main: settings.model, vision: settings.visionModel || settings.model },
+    asr: {
+      engine: settings.asrEngine || 'browser',
+      model: settings.asrModel || 'whisper-1',
+      hasKey: Boolean((settings.asrApiKey || settings.apiKey || '').trim()),
+    },
+    loopback: publicAgentState(),
   });
 });
 
@@ -53,6 +77,9 @@ app.post('/api/settings', (req, res) => {
     if (patch.apiBaseUrl && !/^https?:\/\//i.test(String(patch.apiBaseUrl).trim())) {
       return res.status(400).json({ error: 'API 地址必须以 http:// 或 https:// 开头。' });
     }
+    if (patch.asrBaseUrl && !/^https?:\/\//i.test(String(patch.asrBaseUrl).trim())) {
+      return res.status(400).json({ error: '语音转写 API 地址必须以 http:// 或 https:// 开头。' });
+    }
     if (patch.customSystemPrompt && String(patch.customSystemPrompt).length > 8000) {
       return res.status(400).json({ error: '自定义系统提示词最长 8000 字。' });
     }
@@ -64,6 +91,76 @@ app.post('/api/settings', (req, res) => {
 
 app.post('/api/test-connection', async (req, res) => {
   res.json(await testConnection());
+});
+
+// ---------- 语音转写与实时监听 ----------
+
+app.post('/api/audio/transcribe', audioUpload.single('file'), async (req, res) => {
+  const file = req.file || (req.files && req.files[0]);
+  if (!file) return res.status(400).json({ error: '没有收到音频文件。' });
+  try {
+    const settings = store.getSettings();
+    const result = await transcribeAudio({
+      buffer: file.buffer,
+      filename: file.originalname,
+      mimeType: file.mimetype,
+      settings,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err.message || '语音转写失败' });
+  }
+});
+
+app.get('/api/listening/events', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  listeningClients.add(res);
+  sse(res, 'ready', { clients: listeningClients.size, loopback: publicAgentState() });
+  sse(res, 'agent', publicAgentState());
+  const heartbeat = setInterval(() => {
+    try { res.write(': keepalive\n\n'); } catch (_) { /* ignore */ }
+  }, 20000);
+  res.on('close', () => {
+    clearInterval(heartbeat);
+    listeningClients.delete(res);
+  });
+});
+
+app.post('/api/listening/push', (req, res) => {
+  const loopbackToken = process.env.DEFENSE_LOOPBACK_TOKEN;
+  if (loopbackToken && String(req.headers['x-loopback-token'] || '') !== loopbackToken) {
+    return res.status(401).json({ error: '回环代理令牌不匹配。' });
+  }
+  const { text = '', source = 'loopback', autoAnswer = true } = req.body || {};
+  const clean = String(text).trim();
+  if (!clean || clean.length > 5000) {
+    return res.status(400).json({ error: '转写文本为空或超过 5000 字。' });
+  }
+  broadcastListening('transcript', {
+    text: clean,
+    source,
+    autoAnswer: Boolean(autoAnswer),
+    at: new Date().toISOString(),
+  });
+  res.json({ ok: true, clients: listeningClients.size });
+});
+
+app.post('/api/listening/agent', (req, res) => {
+  const loopbackToken = process.env.DEFENSE_LOOPBACK_TOKEN;
+  if (loopbackToken && String(req.headers['x-loopback-token'] || '') !== loopbackToken) {
+    return res.status(401).json({ error: '回环代理令牌不匹配。' });
+  }
+  const { status = 'running', model = '', backend = '' } = req.body || {};
+  loopbackAgent.online = status === 'running';
+  loopbackAgent.model = String(model).slice(0, 120);
+  loopbackAgent.backend = String(backend).slice(0, 40);
+  if (loopbackAgent.online) loopbackAgent.lastSeen = Date.now();
+  const state = publicAgentState();
+  broadcastListening('agent', state);
+  res.json({ ok: true, ...state });
 });
 
 app.get('/api/documents', (req, res) => res.json(store.listDocuments()));

@@ -3,6 +3,7 @@
 const $ = (id) => document.getElementById(id);
 
 const MODE_DESC = {
+  listen: '扬声器回路录音 + 本地 Whisper 转写老师提问 → 调用你的 API 生成可直接照念的回答。',
   mock: '模拟评委自动出题，给出参考回答、追问预备与扣分点。',
   qa: '围绕上传材料回答任意答辩问题，并标注文档页码来源。',
   self_intro: '按 3 / 5 / 10 分钟生成可直接口播的答辩开场自述稿。',
@@ -23,16 +24,22 @@ const QUICK_QUESTIONS = [
 const state = {
   docs: [],
   selected: new Set(),
-  mode: 'mock',
+  mode: 'listen',
   minutes: 5,
   settings: null,
   generating: false,
   abortController: null,
   history: [],
   lastSources: [],
+  lastAnswerText: '',
   timerSeconds: 0,
   timerRunning: false,
   timerHandle: null,
+  listenSource: 'loopback',
+  listenEngine: 'browser',
+  transcriptHistory: [],
+  listening: false,
+  listener: null,
 };
 
 function toast(message, isError = false) {
@@ -101,6 +108,7 @@ async function api(url, options = {}) {
 async function init() {
   renderQuickQuestions();
   bindEvents();
+  initListening();
   await Promise.all([loadSettings(), loadDocs(), loadHistory(), loadHealth()]);
 }
 
@@ -133,6 +141,14 @@ async function loadSettings() {
   $('jsonMode').checked = Boolean(s.jsonMode);
   $('useMaxCompletionTokens').checked = Boolean(s.useMaxCompletionTokens);
   $('customSystemPrompt').value = s.customSystemPrompt || '';
+  $('asrBaseUrl').value = s.asrBaseUrl || '';
+  $('asrModel').value = s.asrModel || '';
+  $('asrApiKey').value = '';
+  $('asrApiKey').placeholder = s.hasAsrApiKey ? `已保存：${s.asrApiKeyMasked}（留空表示不修改）` : 'sk-...（可选，留空复用主 Key）';
+  $('autoAnswerToggle').checked = s.autoAnswer !== false;
+  $('speakAnswerToggle').checked = Boolean(s.speakAnswer);
+  state.listenEngine = s.asrEngine === 'api' ? 'api' : 'browser';
+  syncListenEngineUI();
 }
 
 async function loadDocs() {
@@ -226,7 +242,7 @@ function setAnswerText(text, modeLabel, modelLabel) {
 }
 
 function modeName(mode) {
-  return { mock: '模拟评委', qa: '自由提问', self_intro: '答辩自述稿', slide_script: 'PPT 逐页讲稿', risk_review: '质疑与薄弱点', summary: '材料摘要' }[mode] || mode;
+  return { listen: '实时听辨', mock: '模拟评委', qa: '自由提问', self_intro: '答辩自述稿', slide_script: 'PPT 逐页讲稿', risk_review: '质疑与薄弱点', summary: '材料摘要' }[mode] || mode;
 }
 
 function renderSources(sources) {
@@ -238,21 +254,41 @@ function renderSources(sources) {
     sources.slice(0, 10).map((s) => `<span class="source-chip">${escapeHtml(s.docName)} · ${escapeHtml(s.location)}</span>`).join('');
 }
 
-async function generate() {
+function speakText(text) {
+  if (!('speechSynthesis' in window)) return;
+  const clean = String(text || '')
+    .replace(/^【演示模式[^\n]*\n[^\n]*\n?/m, '')
+    .replace(/（来源：[^）]*）/g, '')
+    .replace(/[#*`>【】]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 1500);
+  if (!clean) return;
+  try {
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(clean);
+    u.lang = 'zh-CN';
+    u.rate = 1.05;
+    window.speechSynthesis.speak(u);
+  } catch (_) { /* 浏览器不支持朗读时忽略 */ }
+}
+
+async function generate(options = {}) {
   if (state.generating) return;
-  const question = $('questionInput').value.trim();
+  const question = options.question !== undefined ? options.question : $('questionInput').value.trim();
+  const mode = options.mode || state.mode;
   const documentIds = Array.from(state.selected);
   const controller = new AbortController();
   state.abortController = controller;
   setGenerating(true);
-  setAnswerText('', modeName(state.mode), '连接中…');
+  setAnswerText('', modeName(mode), '连接中…');
   renderSources([]);
   let full = '';
   try {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: state.mode, question, documentIds, minutes: state.minutes }),
+      body: JSON.stringify({ mode, question, documentIds, minutes: state.minutes }),
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -295,6 +331,8 @@ async function generate() {
     }
     if (full) {
       latest = full;
+      state.lastAnswerText = full;
+      if ($('speakAnswerToggle').checked) speakText(full);
       await loadHistory();
     }
   } catch (err) {
@@ -342,9 +380,16 @@ async function saveSettings() {
     jsonMode: $('jsonMode').checked,
     useMaxCompletionTokens: $('useMaxCompletionTokens').checked,
     customSystemPrompt: $('customSystemPrompt').value,
+    asrEngine: state.listenEngine,
+    asrBaseUrl: $('asrBaseUrl').value.trim(),
+    asrModel: $('asrModel').value.trim(),
+    autoAnswer: $('autoAnswerToggle').checked,
+    speakAnswer: $('speakAnswerToggle').checked,
   };
   const key = $('apiKey').value.trim();
   if (key) payload.apiKey = key;
+  const asrKey = $('asrApiKey').value.trim();
+  if (asrKey) payload.asrApiKey = asrKey;
   try {
     const s = await api('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     state.settings = s;
@@ -391,6 +436,125 @@ async function testConnection() {
   } finally {
     btn.disabled = false;
     btn.textContent = '测试连接';
+  }
+}
+
+// ---------- 实时听辨 ----------
+function setListenStatus(text, kind = '') {
+  const el = $('listenStatus');
+  el.textContent = text;
+  el.className = `listen-status${kind ? ` ${kind}` : ''}`;
+}
+
+function renderLevel(rms) {
+  const bars = $('levelMeter').children;
+  const level = Math.min(1, Math.max(0, rms * 320));
+  $('levelMeter').classList.toggle('active', level > 0.08);
+  for (let i = 0; i < bars.length; i++) {
+    const threshold = (i + 1) / bars.length;
+    bars[i].style.height = `${3 + Math.round((level >= threshold ? 12 : Math.max(0, level / threshold) * 12))}px`;
+  }
+}
+
+function syncListenEngineUI() {
+  document.querySelectorAll('#asrEngineGroup .seg').forEach((s) => s.classList.toggle('active', s.dataset.engine === state.listenEngine));
+  if (state.listener) state.listener.setEngine(state.listenEngine);
+  $('loopbackGuide').hidden = state.listenSource !== 'loopback';
+  const hints = {
+    loopback: '主链路复刻参考项目：扬声器回路录音 + 本地 Whisper 离线转写 → 调用你配置的大模型 API 生成口述回答；线下无会议音频时可切到「麦克风（线下）」。',
+    mic: state.listenEngine === 'browser'
+      ? '麦克风音频默认在浏览器内实时识别（Chrome / Edge 免费），回答由你在「模型设置」中配置的大模型 API 生成。'
+      : '麦克风音频切片会发往你在「模型设置 → 语音转写」中配置的 OpenAI 兼容接口；未配置 ASR Key 时复用主模型 Key。',
+    tab: '共享会议/标签页时请勾选「同时分享标签页音频」，并把「语音转写」切到「API 转写」。',
+    file: '选择本地音频文件（wav / mp3 / webm 等）直接转写并生成回答，适合复盘老师提问。',
+  };
+  $('listenHint').textContent = hints[state.listenSource] || hints.mic;
+}
+
+function renderTranscriptHistory() {
+  const list = $('transcriptHistory');
+  if (!state.transcriptHistory.length) { list.innerHTML = ''; return; }
+  list.innerHTML = state.transcriptHistory.map((item, i) =>
+    `<button class="transcript-chip${item.text === $('transcriptInput').value ? ' active' : ''}" data-transcript-index="${i}" title="${escapeHtml(item.text)}">${escapeHtml(item.text.slice(0, 46))}${item.text.length > 46 ? '…' : ''}</button>`
+  ).join('');
+}
+
+function onTranscript(text, source) {
+  const label = { browser: '浏览器识别', api: 'API 转写', file: '音频文件', loopback: '回环代理', 'loopback-whisper': '本地 Whisper' }[source] || '转写';
+  setListenStatus(`${label}：${text.slice(0, 32)}${text.length > 32 ? '…' : ''}`);
+  $('transcriptInput').value = text;
+  state.transcriptHistory.unshift({ text, source, at: new Date().toISOString() });
+  state.transcriptHistory = state.transcriptHistory.slice(0, 30);
+  renderTranscriptHistory();
+  if ($('autoAnswerToggle').checked) {
+    generate({ mode: 'qa', question: text });
+  } else {
+    toast('已识别到老师提问，可点「用这段文字生成回答」');
+  }
+}
+
+function initListening() {
+  state.listener = new window.DefenseListening({
+    onStatus: (text) => setListenStatus(text, 'live'),
+    onLevel: renderLevel,
+    onTranscript,
+    onError: (err) => {
+      setListenStatus(err.message || '监听异常', 'error');
+      toast(err.message || '监听异常', true);
+    },
+  });
+  state.listener.setEngine(state.listenEngine);
+  state.listener.connectLoopback((agent) => {
+    const el = $('loopbackState');
+    if (agent?.online) {
+      el.textContent = `本地 Whisper 代理：已连接${agent.model ? ` · ${agent.model}` : ''}${agent.backend ? ` (${agent.backend})` : ''}`;
+      el.className = 'loopback-state online';
+    } else {
+      el.textContent = '本地 Whisper 代理：未启动';
+      el.className = 'loopback-state';
+    }
+  });
+}
+
+async function toggleListening() {
+  if (state.listening) {
+    state.listener.stop();
+    state.listening = false;
+    $('listenStartBtn').textContent = state.listenSource === 'loopback' ? '查看本地代理状态' : '开始监听老师说话';
+    $('listenStartBtn').className = 'btn btn-primary';
+    setListenStatus('已停止监听');
+    return;
+  }
+  if (state.listenSource === 'loopback') {
+    const online = $('loopbackState').classList.contains('online');
+    setListenStatus(online ? '本地 Whisper 已连接，等待老师说话…' : '请先在终端启动本地 Whisper 回环代理（见上方命令）', online ? 'live' : 'error');
+    return;
+  }
+  if (state.listenSource === 'file') {
+    $('audioFileInput').click();
+    return;
+  }
+  try {
+    await state.listener.start();
+    state.listening = true;
+    $('listenStartBtn').textContent = '停止监听';
+    $('listenStartBtn').className = 'btn btn-ghost';
+  } catch (err) {
+    setListenStatus(err.message, 'error');
+    toast(err.message, true);
+  }
+}
+
+async function handleAudioFile(file) {
+  if (!file) return;
+  setListenStatus(`转写音频文件：${file.name}`, 'live');
+  try {
+    await state.listener.transcribeFile(file);
+  } catch (err) {
+    setListenStatus(err.message, 'error');
+    toast(err.message, true);
+  } finally {
+    $('audioFileInput').value = '';
   }
 }
 
@@ -460,10 +624,14 @@ function bindEvents() {
   $('modeTabs').addEventListener('click', (e) => {
     const tab = e.target.closest('.mode-tab');
     if (!tab) return;
+    const prevMode = state.mode;
     state.mode = tab.dataset.mode;
+    if (prevMode === 'listen' && state.mode !== 'listen' && state.listening) toggleListening();
     document.querySelectorAll('.mode-tab').forEach((t) => t.classList.toggle('active', t === tab));
     $('modeDesc').textContent = MODE_DESC[state.mode];
     $('answerModeBadge').textContent = modeName(state.mode);
+    $('listenPanel').hidden = state.mode !== 'listen';
+    document.querySelector('.composer').hidden = state.mode === 'listen';
     $('questionRow').hidden = state.mode === 'self_intro' || state.mode === 'slide_script' || state.mode === 'summary' || state.mode === 'risk_review';
     $('minutesRow').hidden = state.mode !== 'self_intro';
     $('questionInput').placeholder = state.mode === 'mock'
@@ -478,7 +646,7 @@ function bindEvents() {
     document.querySelectorAll('#minutesGroup .seg').forEach((s) => s.classList.toggle('active', s === seg));
   });
 
-  $('generateBtn').addEventListener('click', generate);
+  $('generateBtn').addEventListener('click', () => generate());
   $('stopBtn').addEventListener('click', () => { state.abortController?.abort(); toast('已停止生成'); });
   $('questionInput').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); generate(); }
@@ -547,6 +715,77 @@ function bindEvents() {
     clearInterval(state.timerHandle);
     state.timerSeconds = 0;
     renderTimer();
+  });
+
+  // 实时听辨事件
+  $('audioSourceGroup').addEventListener('click', (e) => {
+    const seg = e.target.closest('.seg');
+    if (!seg) return;
+    if (state.listening) toggleListening();
+    state.listenSource = seg.dataset.source;
+    document.querySelectorAll('#audioSourceGroup .seg').forEach((s) => s.classList.toggle('active', s === seg));
+    state.listener.setSource(state.listenSource);
+    $('listenStartBtn').textContent = {
+      loopback: '查看本地代理状态',
+      file: '选择音频文件转写',
+    }[state.listenSource] || '开始监听老师说话';
+    syncListenEngineUI();
+  });
+  $('asrEngineGroup').addEventListener('click', (e) => {
+    const seg = e.target.closest('.seg');
+    if (!seg) return;
+    if (state.listening) toggleListening();
+    state.listenEngine = seg.dataset.engine;
+    syncListenEngineUI();
+    api('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ asrEngine: state.listenEngine }),
+    }).catch(() => {});
+  });
+  $('listenStartBtn').addEventListener('click', toggleListening);
+  $('copyLoopbackCmdBtn').addEventListener('click', async () => {
+    const cmd = $('loopbackCmd').textContent;
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(cmd);
+      toast('启动命令已复制，在终端粘贴运行即可');
+    } else {
+      toast('请手动复制上方命令', true);
+    }
+  });
+  $('audioFileInput').addEventListener('change', (e) => handleAudioFile(e.target.files?.[0]));
+  $('retryTranscriptBtn').addEventListener('click', () => {
+    const text = $('transcriptInput').value.trim();
+    if (!text) return toast('暂无转写文本', true);
+    generate({ mode: 'qa', question: text });
+  });
+  $('transcriptHistory').addEventListener('click', (e) => {
+    const chip = e.target.closest('.transcript-chip');
+    if (!chip) return;
+    const item = state.transcriptHistory[Number(chip.dataset.transcriptIndex)];
+    if (!item) return;
+    $('transcriptInput').value = item.text;
+    renderTranscriptHistory();
+  });
+  $('autoAnswerToggle').addEventListener('change', (e) => {
+    api('/api/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ autoAnswer: e.target.checked }),
+    }).catch(() => {});
+  });
+  $('speakAnswerToggle').addEventListener('change', (e) => {
+    if (!e.target.checked && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+    api('/api/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ speakAnswer: e.target.checked }),
+    }).catch(() => {});
+  });
+  document.querySelector('.asr-presets')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.preset-btn');
+    if (!btn) return;
+    $('asrBaseUrl').value = btn.dataset.asrBase;
+    $('asrModel').value = btn.dataset.asrModel;
+    toast(`已填入 ${btn.textContent} 转写预设`);
   });
 }
 

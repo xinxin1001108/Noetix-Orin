@@ -111,6 +111,61 @@ async function run() {
     const left = await jsonFetch(`${base}/api/documents`);
     assert.strictEqual(left.data.length, 2);
     console.log('[PASS] DELETE /api/documents/:id');
+
+    // 8. 本地回环代理心跳与转写推送链路
+    const ac = new AbortController();
+    const sseRes = await fetch(`${base}/api/listening/events`, { signal: ac.signal });
+    assert.strictEqual(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = '';
+    const readEvent = async (want) => {
+      for (let i = 0; i < 20; i++) {
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('SSE timeout')), 3000)),
+        ]);
+        if (chunk.done) throw new Error('SSE closed');
+        sseBuf += decoder.decode(chunk.value, { stream: true });
+        const blocks = sseBuf.split('\n\n');
+        sseBuf = blocks.pop() || '';
+        for (const block of blocks) {
+          let ev = '', dt = '';
+          for (const line of block.split('\n')) {
+            if (line.startsWith('event:')) ev = line.slice(6).trim();
+            if (line.startsWith('data:')) dt += line.slice(5).trim();
+          }
+          if (ev === want) return JSON.parse(dt);
+        }
+      }
+      throw new Error(`未收到事件 ${want}`);
+    };
+    const ready = await readEvent('ready');
+    assert.strictEqual(ready.loopback.online, false);
+    const agent = await jsonFetch(`${base}/api/listening/agent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'running', model: 'small', backend: 'cpu' }),
+    });
+    assert.strictEqual(agent.data.online, true);
+    assert.strictEqual((await readEvent('agent')).online, true);
+    const pushed = await jsonFetch(`${base}/api/listening/push`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '请说明你的创新点', source: 'loopback-whisper' }),
+    });
+    assert.strictEqual(pushed.data.ok, true);
+    assert.strictEqual((await readEvent('transcript')).text, '请说明你的创新点');
+    ac.abort();
+    console.log('[PASS] /api/listening/agent + events + push');
+
+    // 9. 无 ASR 密钥时的明确错误提示
+    const asrForm = new FormData();
+    asrForm.append('file', new Blob([new Uint8Array([1, 2, 3, 4])]), 'test.wav');
+    const asr = await jsonFetch(`${base}/api/audio/transcribe`, { method: 'POST', body: asrForm });
+    assert.strictEqual(asr.status, 400);
+    assert.ok(asr.data.error.includes('API Key'));
+    console.log('[PASS] /api/audio/transcribe (missing key guard)');
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

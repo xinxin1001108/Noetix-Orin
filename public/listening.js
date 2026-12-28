@@ -1,0 +1,372 @@
+'use strict';
+
+/**
+ * 实时听辨引擎：参考 InterviewPracticeDesktop 的语音分段与自动提问逻辑。
+ * - 音频源：麦克风 / 会议标签页音频 / 音频文件 / Windows 回环代理推送
+ * - 转写：浏览器 Web Speech API（免费实时中文）或 OpenAI 兼容 /audio/transcriptions
+ * - 端点检测：16kHz mono PCM16、20ms 帧、RMS 0.0035、500ms 静音断句、700ms 稳定提交
+ */
+(function (global) {
+  const SAMPLE_RATE = 16000;
+  const FRAME_BYTES = 640; // 20 ms
+  const RMS_THRESHOLD = 0.0035;
+  const SILENCE_FRAMES = 25; // 500 ms
+  const MIN_SPEECH_FRAMES = 12; // 240 ms，过滤点击与瞬态噪声
+  const SETTLE_MS = 700;
+  const DEDUP_WINDOW_MS = 2 * 60 * 1000;
+
+  const FILLER_RE = /^(好的?|谢谢|嗯+|啊+|哦+|ok|thanks|yes|no|可以|明白了|知道了|了解|收到)[。！!~～,.，\s]*$/i;
+
+  function normalize(text) {
+    return String(text || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5+#]/g, '');
+  }
+
+  function pcmToWavBlob(pcmInt16) {
+    const buf = new ArrayBuffer(44 + pcmInt16.byteLength);
+    const view = new DataView(buf);
+    const writeStr = (offset, str) => { for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i)); };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + pcmInt16.byteLength, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, SAMPLE_RATE, true);
+    view.setUint32(28, SAMPLE_RATE * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, pcmInt16.byteLength, true);
+    new Uint8Array(buf, 44).set(new Uint8Array(pcmInt16.buffer, pcmInt16.byteOffset, pcmInt16.byteLength));
+    return new Blob([buf], { type: 'audio/wav' });
+  }
+
+  function floatToPcm16(input) {
+    const out = new Int16Array(input.length);
+    for (let i = 0; i < input.length; i++) {
+      const s = Math.max(-1, Math.min(1, input[i]));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return out;
+  }
+
+  function frameRms(bytes) {
+    let sum = 0;
+    const count = bytes.length / 2;
+    for (let i = 0; i < bytes.length; i += 2) {
+      const v = (bytes[i] | (bytes[i + 1] << 8)) / 32768;
+      sum += v * v;
+    }
+    return Math.sqrt(sum / count);
+  }
+
+  class PcmSegmenter {
+    constructor(onSegment) {
+      this.onSegment = onSegment;
+      this.lead = [];
+      this.active = [];
+      this.remainder = [];
+      this.speechFrames = 0;
+      this.silenceFrames = 0;
+      this.inSpeech = false;
+      this.lastAudio = Date.now();
+      this.timer = setInterval(() => this.tick(), 100);
+    }
+
+    add(pcmBytes) {
+      this.lastAudio = Date.now();
+      for (let i = 0; i < pcmBytes.length; i++) this.remainder.push(pcmBytes[i]);
+      let consumed = 0;
+      while (this.remainder.length - consumed >= FRAME_BYTES) {
+        this.processFrame(this.remainder.slice(consumed, consumed + FRAME_BYTES));
+        consumed += FRAME_BYTES;
+      }
+      if (consumed) this.remainder.splice(0, consumed);
+    }
+
+    processFrame(frame) {
+      const voiced = frameRms(frame) >= RMS_THRESHOLD;
+      if (!this.inSpeech) {
+        this.lead.push(frame);
+        if (this.lead.length > 15) this.lead.shift();
+        if (!voiced) return;
+        this.inSpeech = true;
+        this.active = this.lead.slice();
+        this.lead = [];
+        this.speechFrames = 1;
+        this.silenceFrames = 0;
+        return;
+      }
+      this.active.push(frame);
+      if (voiced) { this.speechFrames++; this.silenceFrames = 0; }
+      else this.silenceFrames++;
+      if (this.silenceFrames >= SILENCE_FRAMES) this.emit();
+      else if (this.active.length * FRAME_BYTES >= SAMPLE_RATE * 2 * 16) this.emit(true);
+    }
+
+    tick() {
+      if (Date.now() - this.lastAudio >= 550 && this.inSpeech) this.emit();
+    }
+
+    emit(retainOverlap = false) {
+      const frames = this.active.slice();
+      const enoughSpeech = this.speechFrames >= MIN_SPEECH_FRAMES;
+      this.active = [];
+      this.lead = [];
+      this.inSpeech = false;
+      this.speechFrames = 0;
+      this.silenceFrames = 0;
+      if (!enoughSpeech) return;
+      if (retainOverlap) this.lead = frames.slice(-15);
+      const total = frames.reduce((n, f) => n + f.length, 0);
+      const pcm = new Uint8Array(total);
+      let offset = 0;
+      for (const f of frames) { pcm.set(f, offset); offset += f.length; }
+      this.onSegment(pcm);
+    }
+
+    reset() {
+      this.lead = [];
+      this.active = [];
+      this.remainder = [];
+      this.speechFrames = 0;
+      this.silenceFrames = 0;
+      this.inSpeech = false;
+      this.lastAudio = Date.now();
+    }
+
+    dispose() { clearInterval(this.timer); }
+  }
+
+  class ListeningEngine {
+    constructor(callbacks = {}) {
+      this.onStatus = callbacks.onStatus || (() => {});
+      this.onLevel = callbacks.onLevel || (() => {});
+      this.onTranscript = callbacks.onTranscript || (() => {});
+      this.onError = callbacks.onError || (() => {});
+      this.running = false;
+      this.source = 'mic';
+      this.engine = 'browser';
+      this.recent = new Map();
+      this.stream = null;
+      this.audioCtx = null;
+      this.meterCtx = null;
+      this.meterSource = null;
+      this.processor = null;
+      this.segmenter = null;
+      this.recognition = null;
+      this.speechBuffer = '';
+      this.settleTimer = null;
+      this.loopbackEs = null;
+      this.inFlight = 0;
+    }
+
+    setSource(source) { this.source = source; }
+    setEngine(engine) { this.engine = engine; }
+
+    isSpeechSupported() {
+      return Boolean(global.SpeechRecognition || global.webkitSpeechRecognition);
+    }
+
+    async start() {
+      if (this.running) return;
+      if (this.engine === 'browser') {
+        if (!this.isSpeechSupported()) {
+          throw new Error('当前浏览器不支持实时语音识别，请使用 Chrome / Edge，或切换到「API 转写」。');
+        }
+        if (this.source !== 'mic') {
+          throw new Error('浏览器实时识别只支持麦克风输入；会议标签页或系统声音请切换到「API 转写」。');
+        }
+        await this.startBrowserSpeech();
+      } else {
+        if (this.source === 'file') throw new Error('音频文件模式请直接选择文件上传，无需启动监听。');
+        await this.startApiTranscription();
+      }
+      this.running = true;
+    }
+
+    async startBrowserSpeech() {
+      const SpeechRecognition = global.SpeechRecognition || global.webkitSpeechRecognition;
+      this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      this.startMeter(this.stream);
+
+      const rec = new SpeechRecognition();
+      rec.lang = 'zh-CN';
+      rec.continuous = true;
+      rec.interimResults = true;
+      this.recognition = rec;
+      this.speechBuffer = '';
+
+      rec.onresult = (event) => {
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const part = event.results[i][0]?.transcript || '';
+          if (event.results[i].isFinal) this.speechBuffer += part;
+          else interim += part;
+        }
+        const combined = `${this.speechBuffer}${interim}`.trim();
+        this.onStatus(combined ? `听到：${combined.slice(-40)}` : '正在聆听老师说话…');
+        clearTimeout(this.settleTimer);
+        this.settleTimer = setTimeout(() => {
+          const text = this.speechBuffer.trim();
+          this.speechBuffer = '';
+          if (text) this.submitText(text, 'browser');
+          else this.onStatus('正在聆听老师说话…');
+        }, SETTLE_MS);
+      };
+      rec.onerror = (e) => {
+        if (e.error === 'no-speech' || e.error === 'aborted') return;
+        this.onError(new Error(`浏览器语音识别出错：${e.error}`));
+      };
+      rec.onend = () => {
+        if (!this.running) return;
+        try { rec.start(); } catch (_) { /* 重启间隔内忽略 */ }
+      };
+      rec.start();
+      this.onStatus('正在聆听老师说话（浏览器实时识别）…');
+    }
+
+    async startApiTranscription() {
+      let stream;
+      if (this.source === 'mic') {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      } else if (this.source === 'tab') {
+        if (!navigator.mediaDevices?.getDisplayMedia) {
+          throw new Error('当前浏览器不支持共享标签页音频，请使用 Chrome / Edge，或改用麦克风 / Windows 回环代理。');
+        }
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        const audioTracks = stream.getAudioTracks();
+        if (!audioTracks.length) {
+          stream.getTracks().forEach((t) => t.stop());
+          throw new Error('未捕获到音频：共享时请勾选「同时分享标签页音频」。');
+        }
+        stream.getVideoTracks().forEach((t) => t.stop());
+        audioTracks[0].addEventListener('ended', () => this.stop());
+      } else {
+        throw new Error('未知的音频来源。');
+      }
+      this.stream = stream;
+      this.startMeter(stream);
+
+      const AudioCtx = global.AudioContext || global.webkitAudioContext;
+      this.audioCtx = new AudioCtx({ sampleRate: SAMPLE_RATE });
+      await this.audioCtx.resume();
+      const src = this.audioCtx.createMediaStreamSource(stream);
+      const processor = this.audioCtx.createScriptProcessor(1024, 1, 1);
+      this.processor = processor;
+      this.segmenter = new PcmSegmenter((pcm) => this.sendPcmToAsr(pcm));
+      processor.onaudioprocess = (e) => {
+        if (!this.running) return;
+        const pcm = floatToPcm16(e.inputBuffer.getChannelData(0));
+        const bytes = new Uint8Array(pcm.buffer);
+        this.segmenter.add(bytes);
+        this.onLevel(frameRms(bytes));
+      };
+      src.connect(processor);
+      processor.connect(this.audioCtx.destination); // 保持 ScriptProcessor 持续触发
+      this.onStatus(`正在聆听（${this.source === 'mic' ? '麦克风' : '会议标签页'} → API 转写）…`);
+    }
+
+    startMeter(stream) {
+      try {
+        const AudioCtx = global.AudioContext || global.webkitAudioContext;
+        this.meterCtx = new AudioCtx();
+        this.meterSource = this.meterCtx.createMediaStreamSource(stream);
+        const analyser = this.meterCtx.createAnalyser();
+        analyser.fftSize = 512;
+        this.meterSource.connect(analyser);
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        const tick = () => {
+          if (!this.running) return;
+          analyser.getByteTimeDomainData(data);
+          let sum = 0;
+          for (let i = 0; i < data.length; i++) { const v = (data[i] - 128) / 128; sum += v * v; }
+          this.onLevel(Math.sqrt(sum / data.length));
+          this._meterRaf = requestAnimationFrame(tick);
+        };
+        tick();
+      } catch (_) { /* 电平显示可选 */ }
+    }
+
+    async sendPcmToAsr(pcm) {
+      if (this.inFlight >= 3) return; // 防止积压
+      this.inFlight++;
+      this.onStatus('正在转写老师的话…');
+      try {
+        const form = new FormData();
+        form.append('file', pcmToWavBlob(pcm), 'speech.wav');
+        const res = await fetch('/api/audio/transcribe', { method: 'POST', body: form });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `转写失败（${res.status}）`);
+        this.submitText(data.text, 'api');
+      } catch (err) {
+        this.onError(err);
+      } finally {
+        this.inFlight--;
+        if (this.running) this.onStatus('正在聆听老师说话…');
+      }
+    }
+
+    async transcribeFile(file) {
+      const form = new FormData();
+      form.append('file', file, file.name || 'audio.wav');
+      const res = await fetch('/api/audio/transcribe', { method: 'POST', body: form });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `转写失败（${res.status}）`);
+      this.submitText(data.text, 'file');
+      return data.text;
+    }
+
+    submitText(text, source) {
+      const clean = String(text || '').trim().replace(/\s+/g, ' ');
+      if (clean.length < 2 || FILLER_RE.test(clean)) return;
+      const key = normalize(clean);
+      if (key.length < 2) return;
+      const now = Date.now();
+      for (const [k, t] of this.recent) if (now - t > DEDUP_WINDOW_MS) this.recent.delete(k);
+      if (this.recent.has(key)) return;
+      this.recent.set(key, now);
+      this.onTranscript(clean, source, true);
+    }
+
+    connectLoopback(onAgent = () => {}) {
+      if (this.loopbackEs) return;
+      const es = new EventSource('/api/listening/events');
+      this.loopbackEs = es;
+      es.addEventListener('transcript', (e) => {
+        let payload;
+        try { payload = JSON.parse(e.data); } catch (_) { return; }
+        this.submitText(payload.text, payload.source || 'loopback');
+      });
+      const handleAgent = (e) => {
+        let payload;
+        try { payload = JSON.parse(e.data); } catch (_) { return; }
+        onAgent(payload);
+      };
+      es.addEventListener('agent', handleAgent);
+      es.addEventListener('ready', handleAgent);
+      es.onerror = () => { /* EventSource 自动重连 */ };
+    }
+
+    stop() {
+      this.running = false;
+      clearTimeout(this.settleTimer);
+      if (this._meterRaf) cancelAnimationFrame(this._meterRaf);
+      if (this.recognition) {
+        try { this.recognition.onend = null; this.recognition.stop(); } catch (_) {}
+        this.recognition = null;
+      }
+      if (this.segmenter) { this.segmenter.dispose(); this.segmenter = null; }
+      if (this.processor) { this.processor.onaudioprocess = null; try { this.processor.disconnect(); } catch (_) {} this.processor = null; }
+      if (this.audioCtx) { try { this.audioCtx.close(); } catch (_) {} this.audioCtx = null; }
+      if (this.meterSource) { try { this.meterSource.disconnect(); } catch (_) {} this.meterSource = null; }
+      if (this.meterCtx) { try { this.meterCtx.close(); } catch (_) {} this.meterCtx = null; }
+      if (this.stream) { this.stream.getTracks().forEach((t) => t.stop()); this.stream = null; }
+      this.onLevel(0);
+      this.onStatus('已停止监听');
+    }
+  }
+
+  global.DefenseListening = ListeningEngine;
+})(window);

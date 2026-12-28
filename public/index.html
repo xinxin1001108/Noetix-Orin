@@ -14,7 +14,7 @@
       </div>
       <div>
         <h1>Noetix-Orin <span style="font-size:12px;font-weight:500;color:var(--text-muted)">/ 毕设答辩助手</span></h1>
-        <p>Qianshuo·Wang · 上传 PPT / PDF / Word 材料，大模型流式模拟答辩</p>
+        <p>Qianshuo·Wang · 麦克风听老师提问，调用你的 API 生成回答，照着念即可</p>
       </div>
     </div>
     <div class="topbar-right">
@@ -50,16 +50,64 @@
     <!-- 中间：答辩工作台 -->
     <section class="panel work-panel">
       <div class="mode-tabs" id="modeTabs">
-        <button class="mode-tab active" data-mode="mock">模拟评委</button>
+        <button class="mode-tab active" data-mode="listen">实时听辨</button>
+        <button class="mode-tab" data-mode="mock">模拟评委</button>
         <button class="mode-tab" data-mode="qa">自由提问</button>
         <button class="mode-tab" data-mode="self_intro">答辩自述稿</button>
         <button class="mode-tab" data-mode="slide_script">PPT 逐页讲稿</button>
         <button class="mode-tab" data-mode="risk_review">质疑与薄弱点</button>
         <button class="mode-tab" data-mode="summary">材料摘要</button>
       </div>
-      <p class="mode-desc" id="modeDesc">模拟评委自动出题，给出参考回答、追问预备与扣分点。</p>
+      <p class="mode-desc" id="modeDesc">扬声器回路录音 + 本地 Whisper 转写老师提问 → 调用你的 API 生成可直接照念的回答。</p>
 
-      <div class="composer">
+      <!-- 实时听辨工作区 -->
+      <div class="listen-panel" id="listenPanel">
+        <div class="listen-row">
+          <span class="field-label">音频来源</span>
+          <div class="segmented" id="audioSourceGroup">
+            <button class="seg active" data-source="loopback">扬声器回路 + 本地 Whisper（推荐）</button>
+            <button class="seg" data-source="mic">麦克风（线下）</button>
+            <button class="seg" data-source="tab">会议 / 标签页音频</button>
+            <button class="seg" data-source="file">音频文件</button>
+          </div>
+        </div>
+        <div class="listen-row">
+          <span class="field-label">语音转写</span>
+          <div class="segmented" id="asrEngineGroup">
+            <button class="seg active" data-engine="browser">浏览器实时识别</button>
+            <button class="seg" data-engine="api">API 转写（whisper 兼容）</button>
+          </div>
+        </div>
+        <div class="listen-row listen-toggles">
+          <label class="mini-check"><input type="checkbox" id="autoAnswerToggle" checked /> 识别到问题后自动作答</label>
+          <label class="mini-check"><input type="checkbox" id="speakAnswerToggle" /> 朗读参考回答（浏览器 TTS）</label>
+        </div>
+        <div class="listen-control-row">
+          <button class="btn btn-primary" id="listenStartBtn">开始监听老师说话</button>
+          <span class="listen-status" id="listenStatus">待启动</span>
+          <div class="level-meter" id="levelMeter" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+        </div>
+        <div class="loopback-guide" id="loopbackGuide">
+          <div class="loopback-head">
+            <span class="loopback-state" id="loopbackState">本地 Whisper 代理：未启动</span>
+            <button class="btn btn-ghost btn-sm" id="copyLoopbackCmdBtn">复制启动命令</button>
+          </div>
+          <code id="loopbackCmd">pip install soundcard faster-whisper &amp;&amp; python tools/loopback_whisper.py --model small</code>
+          <p class="muted">采集默认扬声器播放的老师声音（不采集麦克风），由本地 Whisper 离线转写后自动推送到这里并触发你的模型 API 作答。首次运行需下载模型，国内可用 <code>HF_ENDPOINT=https://hf-mirror.com</code> 加速。</p>
+        </div>
+        <input type="file" id="audioFileInput" accept="audio/*" hidden />
+        <div class="transcript-box">
+          <div class="transcript-head">
+            <span class="field-label">老师提问 / 转写文本 <span class="muted">（可直接修改后重新生成）</span></span>
+            <button class="btn btn-ghost btn-sm" id="retryTranscriptBtn">用这段文字生成回答</button>
+          </div>
+          <textarea id="transcriptInput" rows="2" placeholder="开始监听后，老师说话的内容会实时显示在这里…"></textarea>
+          <div class="transcript-history" id="transcriptHistory"></div>
+        </div>
+        <p class="listen-hint" id="listenHint">主链路复刻参考项目：扬声器回路录音 + 本地 Whisper 离线转写 → 调用你配置的大模型 API 生成口述回答；线下没有会议音频时，可切到「麦克风（线下）」。</p>
+      </div>
+
+      <div class="composer" hidden>
         <div class="composer-row" id="questionRow">
           <textarea id="questionInput" rows="2" placeholder="输入答辩问题（留空则由系统围绕材料自动出题）…"></textarea>
         </div>
@@ -95,10 +143,10 @@
         <div class="answer-body" id="answerBody">
           <div class="placeholder">
             <div class="placeholder-icon"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 2 8l10 5 10-5-10-5Z"/><path d="M6 10.5V16c0 2 2.7 3.5 6 3.5s6-1.5 6-3.5v-5.5"/><path d="M22 8v6"/></svg></div>
-            <h3>答辩演练，从上传材料开始</h3>
-            <p>1. 左侧上传答辩 PPT、论文 PDF 或 Word 文档</p>
-            <p>2. 选择「模拟评委 / 自述稿 / 逐页讲稿」等模式</p>
-            <p>3. 大模型基于材料流式作答，并标注引用页码</p>
+            <h3>听老师说话，生成可直接照念的回答</h3>
+            <p>1. 左侧上传答辩 PPT、论文 PDF 或 Word 文档（作为你的答辩资料上下文）</p>
+            <p>2. 在「模型设置」填入你自己的 API 地址、模型 ID 与 Key</p>
+            <p>3. 启动本地「扬声器回路 + Whisper」代理，老师话音落下后自动转写并调用你的模型 API 作答</p>
             <p class="placeholder-note">未配置 API Key 时可先用「演示模式」体验完整流程</p>
           </div>
         </div>
@@ -193,6 +241,30 @@
           <label class="switch-row"><input type="checkbox" id="useMaxCompletionTokens" /><span><b>使用 max_completion_tokens</b><small>适配要求新参数名的模型（如 o1 / GPT-5 系列）</small></span></label>
         </div>
 
+        <div class="asr-section">
+          <h3>实时听辨 · 语音转写（ASR）</h3>
+          <p class="muted">默认使用浏览器内置中文实时识别（免费、无需密钥，仅支持麦克风）。若要用会议标签页音频或 Windows 扬声器回环代理，请配置 OpenAI 兼容的转写接口（如 OpenAI <code>whisper-1</code>、通义 <code>paraformer-realtime-v2</code> 兼容端点等）。</p>
+          <div class="form-grid">
+            <label class="field full">
+              <span class="field-label">ASR API 地址（OpenAI 兼容 /audio/transcriptions）</span>
+              <input type="text" id="asrBaseUrl" placeholder="https://api.openai.com/v1" />
+            </label>
+            <label class="field">
+              <span class="field-label">转写模型 ID</span>
+              <input type="text" id="asrModel" placeholder="whisper-1" />
+            </label>
+            <label class="field">
+              <span class="field-label">ASR API Key <span class="muted">（留空则复用主模型 Key）</span></span>
+              <input type="password" id="asrApiKey" placeholder="sk-...（可选）" autocomplete="off" />
+            </label>
+          </div>
+          <div class="asr-presets">
+            <span class="muted">快捷填入：</span>
+            <button class="preset-btn" data-asr-base="https://api.openai.com/v1" data-asr-model="whisper-1">OpenAI whisper-1</button>
+            <button class="preset-btn" data-asr-base="http://localhost:11434/v1" data-asr-model="whisper">本地兼容服务</button>
+          </div>
+        </div>
+
         <label class="field full">
           <span class="field-label">自定义系统提示词 <span class="muted">（留空使用内置「毕设答辩教练」提示词，最长 8000 字）</span></span>
           <textarea id="customSystemPrompt" rows="7" placeholder="留空即使用内置答辩教练提示词…"></textarea>
@@ -221,6 +293,7 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
+  <script src="/listening.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

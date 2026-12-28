@@ -1,7 +1,7 @@
 {
   "name": "thesis-defense-assistant",
   "version": "1.0.0",
-  "description": "Noetix-Orin（Qianshuo·Wang）毕设答辩助手：上传 PPT / PDF / Word 答辩材料，基于 OpenAI 兼容大模型流式生成答辩稿、模拟追问与参考回答",
+  "description": "Noetix-Orin（Qianshuo·Wang）毕设答辩助手：扬声器回路录音 + 本地 Whisper 转写老师提问，结合上传的 PPT/PDF/Word 材料，调用用户配置的 OpenAI 兼容大模型 API 生成可直接照念的口述回答",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
