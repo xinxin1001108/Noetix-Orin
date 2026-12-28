@@ -20,6 +20,7 @@ const state = {
   listenEngine: 'browser',
   transcriptHistory: [],
   listening: false,
+  paused: false,
   listener: null,
 };
 
@@ -397,6 +398,22 @@ function syncListenEngineUI() {
   $('loopbackGuide').hidden = state.listenSource !== 'loopback';
 }
 
+function friendlyListenError(message) {
+  const raw = String(message || '监听异常');
+  if (/network|浏览器语音识别出错/i.test(raw)) {
+    return '浏览器在线语音识别连不上（需要访问外部服务）。请切回「扬声器回路 + 本地 Whisper」并启动回环代理，这是本系统的主用方案。';
+  }
+  return raw;
+}
+
+function syncPauseUI() {
+  const btn = $('pauseListenBtn');
+  if (!btn) return;
+  btn.hidden = !state.listening;
+  btn.textContent = state.paused ? '继续听辨' : '暂停听辨';
+  btn.className = state.paused ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm';
+}
+
 function renderTranscriptHistory() {
   const list = $('transcriptHistory');
   if (!state.transcriptHistory.length) { list.innerHTML = ''; return; }
@@ -406,6 +423,7 @@ function renderTranscriptHistory() {
 }
 
 function onTranscript(text, source) {
+  if (state.paused) return;
   const label = { browser: '浏览器识别', api: 'API 转写', file: '音频文件', loopback: '回环代理', 'loopback-whisper': '本地 Whisper' }[source] || '转写';
   setListenStatus(`${label}：${text.slice(0, 32)}${text.length > 32 ? '…' : ''}`);
   $('transcriptInput').value = text;
@@ -422,8 +440,9 @@ function initListening() {
     onLevel: renderLevel,
     onTranscript,
     onError: (err) => {
-      setListenStatus(err.message || '监听异常', 'error');
-      toast(err.message || '监听异常', true);
+      const msg = friendlyListenError(err?.message);
+      setListenStatus(msg, 'error');
+      toast(msg, true);
     },
   });
   state.listener.setEngine(state.listenEngine);
@@ -440,28 +459,49 @@ function initListening() {
   });
 }
 
+function enterListeningState() {
+  state.listening = true;
+  state.paused = false;
+  $('listenStartBtn').textContent = '停止监听';
+  $('listenStartBtn').className = 'btn btn-ghost';
+  syncPauseUI();
+}
+
 function toggleListening() {
   if (state.listening) {
+    state.listener.setActive(false);
     state.listener.stop();
     state.listening = false;
-    $('listenStartBtn').textContent = state.listenSource === 'loopback' ? '查看本地代理状态' : '开始监听老师说话';
+    state.paused = false;
+    $('listenStartBtn').textContent = state.listenSource === 'loopback' ? '开始听辨' : '开始监听老师说话';
     $('listenStartBtn').className = 'btn btn-primary';
+    syncPauseUI();
     setListenStatus('已停止监听');
     return;
   }
   if (state.listenSource === 'loopback') {
     const online = $('loopbackState').classList.contains('online');
+    state.listener.setActive(true);
+    state.listener.setPaused(false);
+    enterListeningState();
     setListenStatus(online ? '本地 Whisper 已连接，等待老师说话…' : '请先在终端启动本地 Whisper 回环代理（见上方命令）', online ? 'live' : 'error');
     return;
   }
   state.listener.start().then(() => {
-    state.listening = true;
-    $('listenStartBtn').textContent = '停止监听';
-    $('listenStartBtn').className = 'btn btn-ghost';
+    enterListeningState();
   }).catch((err) => {
-    setListenStatus(err.message, 'error');
-    toast(err.message, true);
+    const msg = friendlyListenError(err?.message);
+    setListenStatus(msg, 'error');
+    toast(msg, true);
   });
+}
+
+function togglePause() {
+  if (!state.listening) return;
+  state.paused = !state.paused;
+  state.listener.setPaused(state.paused);
+  syncPauseUI();
+  setListenStatus(state.paused ? '已暂停听辨：不再接收提问，也不会生成回答' : '已继续听辨，等待老师说话…', state.paused ? '' : 'live');
 }
 
 // ---------- 事件绑定 ----------
@@ -554,8 +594,9 @@ function bindEvents() {
     state.listenSource = seg.dataset.source;
     document.querySelectorAll('#audioSourceGroup .seg').forEach((s) => s.classList.toggle('active', s === seg));
     state.listener.setSource(state.listenSource);
-    $('listenStartBtn').textContent = state.listenSource === 'loopback' ? '查看本地代理状态' : '开始监听老师说话';
+    $('listenStartBtn').textContent = state.listenSource === 'loopback' ? '开始听辨' : '开始监听老师说话';
     syncListenEngineUI();
+    syncPauseUI();
   });
   $('asrEngineGroup').addEventListener('click', (e) => {
     const seg = e.target.closest('.seg');
@@ -569,6 +610,7 @@ function bindEvents() {
     }).catch(() => {});
   });
   $('listenStartBtn').addEventListener('click', toggleListening);
+  $('pauseListenBtn').addEventListener('click', togglePause);
   $('copyLoopbackCmdBtn').addEventListener('click', async () => {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText($('loopbackCmd').textContent);

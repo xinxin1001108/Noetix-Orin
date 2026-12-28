@@ -217,22 +217,18 @@ app.post('/api/chat', async (req, res) => {
   if (!MODE_META[mode]) return res.status(400).json({ error: `不支持的模式：${mode}` });
 
   const settings = store.getSettings();
-  // 实时听辨场景：限制口述篇幅与生成上限，让老师提问后更快拿到可照念的回答
-  const chatSettings = live
-    ? {
-        ...settings,
-        answerWordLimit: Math.min(Number(settings.answerWordLimit) || 700, 350),
-        maxTokens: Math.min(Number(settings.maxTokens) || 1600, 800),
-      }
-    : settings;
+  // 完整沿用用户配置的模型、篇幅与材料量，不做任何「精简」降级
+  const chatSettings = settings;
   const context = selectContext({ documentIds, mode, question });
   // 供演示模式逐页讲稿使用
   context.pageTitlesByDoc = {};
-  for (const doc of documentIds) {
-    const parsed = store.loadParsed(doc);
-    if (parsed) {
-      context.pageTitlesByDoc[doc] = parsed.pages.slice(0, 12).map((p) =>
-        `${p.location} ${p.text.replace(/\n/g, ' ').slice(0, 70)}`);
+  if (store.isDemoMode(settings)) {
+    for (const doc of documentIds) {
+      const parsed = store.loadParsed(doc);
+      if (parsed) {
+        context.pageTitlesByDoc[doc] = parsed.pages.slice(0, 12).map((p) =>
+          `${p.location} ${p.text.replace(/\n/g, ' ').slice(0, 70)}`);
+      }
     }
   }
 

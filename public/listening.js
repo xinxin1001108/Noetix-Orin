@@ -146,6 +146,8 @@
       this.onTranscript = callbacks.onTranscript || (() => {});
       this.onError = callbacks.onError || (() => {});
       this.running = false;
+      this.active = false; // 是否处于「已开始监听」状态（回环代理同样受控）
+      this.paused = false; // 暂停听辨：采集链路保持，但不产生转写与作答
       this.source = 'mic';
       this.engine = 'browser';
       this.recent = new Map();
@@ -164,6 +166,24 @@
 
     setSource(source) { this.source = source; }
     setEngine(engine) { this.engine = engine; }
+
+    /** 回环代理模式下，用 active 控制「开始/停止监听」。 */
+    setActive(value) {
+      this.active = Boolean(value);
+      if (!this.active) this.clearPending();
+    }
+
+    /** 暂停/继续：不销毁采集连接，瞬时生效，避免浏览器识别重连带来的延迟。 */
+    setPaused(value) {
+      this.paused = Boolean(value);
+      if (this.paused) this.clearPending();
+    }
+
+    clearPending() {
+      clearTimeout(this.settleTimer);
+      this.speechBuffer = '';
+      if (this.segmenter) this.segmenter.reset();
+    }
 
     isSpeechSupported() {
       return Boolean(global.SpeechRecognition || global.webkitSpeechRecognition);
@@ -184,6 +204,8 @@
         await this.startApiTranscription();
       }
       this.running = true;
+      this.active = true;
+      this.paused = false;
     }
 
     async startBrowserSpeech() {
@@ -199,6 +221,7 @@
       this.speechBuffer = '';
 
       rec.onresult = (event) => {
+        if (!this.active || this.paused) return;
         let interim = '';
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const part = event.results[i][0]?.transcript || '';
@@ -257,7 +280,7 @@
       this.processor = processor;
       this.segmenter = new PcmSegmenter((pcm) => this.sendPcmToAsr(pcm));
       processor.onaudioprocess = (e) => {
-        if (!this.running) return;
+        if (!this.active || this.paused) return;
         const pcm = floatToPcm16(e.inputBuffer.getChannelData(0));
         const bytes = new Uint8Array(pcm.buffer);
         this.segmenter.add(bytes);
@@ -290,6 +313,7 @@
     }
 
     async sendPcmToAsr(pcm) {
+      if (this.paused || !this.active) return;
       if (this.inFlight >= 3) return; // 防止积压
       this.inFlight++;
       this.onStatus('正在转写老师的话…');
@@ -319,6 +343,7 @@
     }
 
     submitText(text, source) {
+      if (!this.active || this.paused) return;
       const clean = String(text || '').trim().replace(/\s+/g, ' ');
       if (clean.length < 2 || FILLER_RE.test(clean)) return;
       const key = normalize(clean);
@@ -351,6 +376,8 @@
 
     stop() {
       this.running = false;
+      this.active = false;
+      this.paused = false;
       clearTimeout(this.settleTimer);
       if (this._meterRaf) cancelAnimationFrame(this._meterRaf);
       if (this.recognition) {
