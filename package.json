@@ -1,0 +1,30 @@
+{
+  "name": "thesis-defense-assistant",
+  "version": "1.0.0",
+  "description": "Noetix-Orin（Qianshuo·Wang）毕设答辩助手：上传 PPT / PDF / Word 答辩材料，基于 OpenAI 兼容大模型流式生成答辩稿、模拟追问与参考回答",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "test": "node tests/smoke-test.js"
+  },
+  "keywords": [
+    "毕业设计",
+    "答辩",
+    "PPT",
+    "PDF",
+    "Word",
+    "LLM",
+    "SSE"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.16",
+    "express": "^4.21.2",
+    "multer": "^2.5.0",
+    "pdf-parse": "^1.1.1"
+  }
+}
