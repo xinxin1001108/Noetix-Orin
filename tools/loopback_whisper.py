@@ -31,11 +31,22 @@ import urllib.request
 
 try:
     import numpy as np
+except ImportError:
+    np = None
+try:
     import soundcard as sc
+except ImportError:
+    sc = None
+try:
     from faster_whisper import WhisperModel
-except ImportError as exc:
-    print(f"[错误] 缺少依赖：{exc}\n请先运行：pip install soundcard faster-whisper", file=sys.stderr)
-    sys.exit(1)
+except ImportError:
+    WhisperModel = None
+
+
+def require_deps():
+    missing = [name for name, ok in [("soundcard", sc), ("faster-whisper", WhisperModel), ("numpy", np)] if ok is None]
+    if missing:
+        raise RuntimeError(f"缺少依赖：{', '.join(missing)}；请先运行：pip install soundcard faster-whisper")
 
 SAMPLE_RATE = 16000
 FRAME_BYTES = 640  # 20 ms mono PCM16
@@ -44,7 +55,8 @@ SILENCE_FRAMES = 25  # 500 ms
 MIN_SPEECH_FRAMES = 12  # 240 ms
 SETTLE_MS = 700
 DEDUP_WINDOW_MS = 2 * 60 * 1000
-FILLER_RE = re.compile(r"^(好的?|谢谢|嗯+|啊+|哦+|ok|thanks|yes|no|可以|明白了|知道了|了解|收到)[。！!~～,.，\s]*$", re.I)
+FILLER_WORD = r"(?:好的?|谢谢|嗯+|啊+|哦+|ok|thanks|yes|no|可以|明白了|知道了|了解|收到)"
+FILLER_RE = re.compile(rf"^(?:{FILLER_WORD}|[。！!~～,.，\s])+$", re.I)
 
 
 def normalize(text):
@@ -234,6 +246,7 @@ class LoopbackWhisperAgent:
                 self.queue.task_done()
 
     def run(self):
+        require_deps()
         self.load_model()
         speaker = sc.default_speaker()
         loopback = sc.get_microphone(speaker.name, include_loopback=True)
@@ -283,7 +296,11 @@ def main():
     parser.add_argument("--vocabulary", default="", help="可选：论文题目与专业术语，提升中文识别准确率")
     parser.add_argument("--no-auto-answer", action="store_true", help="只推送转写文本，不自动触发回答")
     args = parser.parse_args()
-    LoopbackWhisperAgent(args).run()
+    try:
+        LoopbackWhisperAgent(args).run()
+    except RuntimeError as e:
+        print(f"[错误] {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

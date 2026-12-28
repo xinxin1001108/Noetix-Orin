@@ -15,7 +15,7 @@
   const SETTLE_MS = 700;
   const DEDUP_WINDOW_MS = 2 * 60 * 1000;
 
-  const FILLER_RE = /^(好的?|谢谢|嗯+|啊+|哦+|ok|thanks|yes|no|可以|明白了|知道了|了解|收到)[。！!~～,.，\s]*$/i;
+  const FILLER_RE = /^(?:(?:好的?|谢谢|嗯+|啊+|哦+|ok|thanks|yes|no|可以|明白了|知道了|了解|收到)|[。！!~～,.，\s])+$/i;
 
   function normalize(text) {
     return String(text || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5+#]/g, '');
