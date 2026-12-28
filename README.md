@@ -85,7 +85,13 @@ url=https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC
 room=abc123
 ```
 
-也可用命令行参数覆盖：`start-loopback.bat "https://.../?sharecode=..." abc123`。非 Windows 或喜欢手动时，在**项目根目录**打开终端运行 `python -u tools/loopback_whisper.py --url "..." --room abc123`。
+也可用命名参数覆盖（**CMD 和 PowerShell 都写 `.\` 前缀**，PowerShell 默认不从当前目录加载命令）：
+
+```bat
+.\start-loopback.bat --url "https://.../?sharecode=..." --room abc123
+```
+
+参数会原样传给 Python 脚本（如 `--beam-size 5`），配置文件的值只是默认值。非 Windows 或喜欢手动时，在**项目根目录**打开终端运行 `python -u tools/loopback_whisper.py --url "..." --room abc123`。
 
 > 注意：同一台机器只跑**一个**代理进程，否则两路采集会重复触发回答；切换目标前先关掉旧窗口。
 
@@ -124,7 +130,7 @@ room=abc123
 线上页面的「本地 Whisper 代理」区域会按当前访问地址**自动生成启动命令**，形如：
 
 ```bat
-start-loopback.bat --url "https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC" --room abc123
+.\start-loopback.bat --url "https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC" --room abc123
 ```
 
 在项目根目录打开 CMD 粘贴，或直接双击 `start-loopback.bat`（详细见上文「Windows 一键启动」）。非 Windows 用页面提示的 `python tools/loopback_whisper.py ...` 版本。命令里的 `sharecode` 会被自动附加到代理的每一个 API 请求，否则会被网关拒绝；前提是本机的 `soundcard` / `faster-whisper` 与本地模型已就绪（一键脚本会自动安装依赖）。
@@ -132,6 +138,8 @@ start-loopback.bat --url "https://thesis-defense-listen.app.workbuddy.host/?shar
 ### 房间码：多人互不串台
 
 公网链接带 `?room=abc123` 时，SSE 转写与代理心跳只广播给**同一房间**的浏览器，同学、评委各用各的房间码即可。房间码由页面自动生成并显示在监听面板，也可在链接里手动指定。本机 `localhost` 默认不启用房间码，兼容旧版不带参数的代理。
+
+> 兼容兜底：答辩者本机代理指定了 `--room` 时，服务端会把心跳与转写**额外镜像给不带 `?room=` 的默认房间**，所以直接打开主链接（或浏览器记住的旧房间码与代理不一致）也能看到「代理已连接」和提问；其它带房间码的链接仍然互相隔离。
 
 ### 可选：访问口令
 
@@ -178,6 +186,9 @@ npm test
 - **浏览器语音识别出错：network**：浏览器在线语音识别依赖外部服务，国内网络常不可用。主用方案是「扬声器回路 + 本地 Whisper」，麦克风只是线下备用。
 - **模糊发音 / 专业术语识别不准**：见下方「识别准确率」；正常发音仍是一次 `base` 推理（0.67 秒），只有低置信度才额外做一次 `small` 复核（约 +2 秒），不会日常拖慢。
 - **`Python was not found: run without arguments to install...` / `can't open file 'tools/loopback_whisper.py'`**：CMD 里的 `python` 命中了 Microsoft Store 别名，且当前目录不是项目根目录。双击项目根目录的 `start-loopback.bat` 即可（见「Windows 一键启动」），不要直接粘贴旧的 `python tools/...` 命令。
+- **`无法将 start-loopback.bat 项识别为 cmdlet...` / `CommandNotFoundException`**：在 PowerShell 里运行需写成 `.\start-loopback.bat`（PowerShell 不从当前目录加载命令）；`.\` 前缀在 CMD 里同样可用。
+- **`error: argument --url: expected one argument`**：旧版脚本把 `--url` 误当成位置参数。更新到最新版的 `start-loopback.bat`，参数会原样透传；也可直接双击用 `proxy.conf` 默认值。
+- **在没有 `models/` 的目录（如发布副本 `Noetix-Orin-Online`）运行**：脚本能启动但 Whisper 会联网下载模型。请到**项目根目录**（含 `models/` 与 `proxy.conf`）双击运行。
 
 ## 识别准确率（模糊发音三层纠错）
 

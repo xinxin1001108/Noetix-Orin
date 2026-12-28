@@ -88,7 +88,7 @@
             <button class="btn btn-ghost btn-sm" id="copyLoopbackCmdBtn">复制启动命令</button>
           </div>
           <code id="loopbackCmd">start-loopback.bat</code>
-          <p class="cmd-tip"><strong>Windows 最省事：双击项目根目录的 <code>start-loopback.bat</code></strong>，脚本会自动找到 Python、检查依赖并读取 <code>proxy.conf</code> 里的网址与房间码，保持黑窗口开着即可。也可以在<strong>项目根目录</strong>打开 CMD 粘贴上面的命令（非 Windows 用 <code id="loopbackCmdPython">python tools/loopback_whisper.py</code>）。</p>
+          <p class="cmd-tip"><strong>Windows 最省事：双击项目根目录的 <code>start-loopback.bat</code></strong>，脚本会自动找到 Python、检查依赖并读取 <code>proxy.conf</code> 里的网址与房间码，保持黑窗口开着即可。也可以在<strong>项目根目录</strong>打开 CMD 或 PowerShell 粘贴上面的命令（<code>.\</code> 前缀两者通用，PowerShell 不能省略；非 Windows 用 <code id="loopbackCmdPython">python tools/loopback_whisper.py</code>）。</p>
           <div class="room-hint" id="roomHint" hidden></div>
         </div>
         <input type="file" id="audioFileInput" accept="audio/*" hidden />

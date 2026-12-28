@@ -135,7 +135,7 @@ function refreshAccessUI() {
   let origin = base;
   if (shareCode) origin = `${base}?sharecode=${encodeURIComponent(shareCode)}`;
   // Windows 一键脚本优先（自动探测 Python / 装依赖 / cd 到项目根目录），python 命令作为备用
-  let cmd = 'start-loopback.bat';
+  let cmd = '.\\start-loopback.bat'; // CMD 与 PowerShell 都从当前目录执行
   let pyCmd = 'python tools/loopback_whisper.py';
   const args = [];
   if (!LOCAL_HOST || PUBLIC_URL) args.push(`--url "${origin}"`);

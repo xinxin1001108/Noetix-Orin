@@ -35,7 +35,7 @@ url=https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC
 room=abc123
 ```
 
-也可双击改为命令行传参 `start-loopback.bat "https://.../?sharecode=..." abc123`。手动方式（非 Windows / 高级用户）需在**项目根目录**另开终端运行：
+也可改用命名参数（CMD / PowerShell 都需 `.\` 前缀，PowerShell 不从当前目录加载命令）：`.\start-loopback.bat --url "https://.../?sharecode=..." --room abc123`，参数原样透传给 Python，`proxy.conf` 的值只作默认值。手动方式（非 Windows / 高级用户）需在**项目根目录**另开终端运行：
 
 ```bash
 python -u tools/loopback_whisper.py
@@ -260,6 +260,9 @@ ollama serve
 | 线上页面显示「本地 Whisper 代理：未启动」 | 云端无声卡；在本机按页面生成的命令启动代理（`--url` 必须带 `sharecode`，`--room` 要与页面一致）；Windows 可直接双击项目根目录的 `start-loopback.bat` |
 | `Python was not found: run without arguments to install from the Microsoft Store` | CMD 的 `python` 命中商店占位别名。改用 `start-loopback.bat`（自动探测 Python 真实路径、检查依赖、`cd` 到项目根目录），或安装 Python 时勾选「Add python.exe to PATH」 |
 | `can't open file 'tools/loopback_whisper.py': No such file or directory` | 当前目录不是项目根目录；先 `cd /d` 到项目目录，或直接用 `start-loopback.bat` |
+| `无法将 start-loopback.bat 项识别为 cmdlet` / `CommandNotFoundException` | PowerShell 默认不从当前目录加载命令；写成 `.\start-loopback.bat`（CMD 也兼容） |
+| `error: argument --url: expected one argument` | 旧版启动脚本把命名参数误当位置参数；更新 `start-loopback.bat`，或直接双击使用 `proxy.conf` |
+| 脚本能启动但一直卡在下载模型 | 运行目录缺少 `models/`（如发布副本 `Noetix-Orin-Online`）；改到项目根目录运行，或设 `HF_ENDPOINT=https://hf-mirror.com` |
 | 两个代理窗口同时采集、回答重复触发 | 同一台机器只保留一个代理进程，切换目标前先关掉旧窗口 |
 | 线上代理推送返回 403「链接不完整」 | `--url` 少了 `sharecode`；从页面点「复制启动命令」重新获取，代理会把该凭据附加到每个 API 请求 |
 | 多人同时打开互相看到对方的提问 | 使用不同 `?room=` 房间码；右上角「分享链接」会自动带上当前房间码 |

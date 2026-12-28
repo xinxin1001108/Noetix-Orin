@@ -216,7 +216,7 @@ app.post('/api/listening/push', (req, res) => {
   }
   const room = roomOf(req);
   const { confidence = 'high', candidates = [], terms = [], avgLogprob, preciseUsed = false } = req.body || {};
-  const clients = broadcastListening('transcript', {
+  const payload = {
     text: clean,
     source,
     autoAnswer: Boolean(autoAnswer),
@@ -226,7 +226,10 @@ app.post('/api/listening/push', (req, res) => {
     avgLogprob: Number(avgLogprob) || 0,
     preciseUsed: Boolean(preciseUsed),
     at: new Date().toISOString(),
-  }, room);
+  };
+  let clients = broadcastListening('transcript', payload, room);
+  // 兼容没带 ?room= 的主链接：代理指定了房间时，同时镜像给默认房间（其它房间仍隔离）
+  if (room) clients += broadcastListening('transcript', payload, '');
   res.json({ ok: true, clients, room });
 });
 
@@ -246,6 +249,10 @@ app.post('/api/listening/agent', (req, res) => {
   agentByRoom.set(room, state);
   const publicState = publicAgentState(room);
   broadcastListening('agent', publicState, room);
+  if (room) {
+    agentByRoom.set('', state);
+    broadcastListening('agent', publicState, '');
+  }
   res.json({ ok: true, ...publicState });
 });
 

@@ -42,35 +42,46 @@ if errorlevel 1 (
   echo [2/3] Dependencies OK
 )
 
-rem ---- 3) Target URL and room (proxy.conf, then command-line override) ----
+rem ---- 3) Defaults from proxy.conf, passed to Python via env vars ----
+rem     Command-line --url / --room always override these (argparse default = env var).
 set "CONF=%~dp0proxy.conf"
-set "TARGET_URL="
-set "TARGET_ROOM="
+rem Running from a sibling copy (e.g. the publish folder)? reuse the project's config/models.
+if not exist "%CONF%" if exist "%~dp0..\ThesisDefenseAssistant\proxy.conf" set "CONF=%~dp0..\ThesisDefenseAssistant\proxy.conf"
+set "DEFENSE_SERVER_URL="
+set "DEFENSE_ROOM="
 if exist "%CONF%" (
   for /f "usebackq tokens=1,* delims==" %%a in ("%CONF%") do (
-    if /i "%%a"=="url" set "TARGET_URL=%%b"
-    if /i "%%a"=="room" set "TARGET_ROOM=%%b"
+    if /i "%%a"=="url" set "DEFENSE_SERVER_URL=%%b"
+    if /i "%%a"=="room" set "DEFENSE_ROOM=%%b"
   )
 )
-if not "%~1"=="" set "TARGET_URL=%~1"
-if not "%~2"=="" set "TARGET_ROOM=%~2"
-if not defined TARGET_URL set "TARGET_URL=http://127.0.0.1:3000"
+if not defined DEFENSE_SERVER_URL set "DEFENSE_SERVER_URL=http://127.0.0.1:3000"
 
-set ARGS=--url "%TARGET_URL%"
-if defined TARGET_ROOM set ARGS=%ARGS% --room %TARGET_ROOM%
+rem ---- 4) Pass named args (--url "..." --room xxx ...) straight to Python ----
+rem     proxy.conf values are argparse defaults, so explicit args win automatically.
+set "PYARGS=%*"
 
-echo [3/3] URL : %TARGET_URL%
-if defined TARGET_ROOM echo       ROOM: %TARGET_ROOM%
+rem No local models\ ? reuse the sibling project's offline models instead of downloading.
+if not exist "%~dp0models" (
+  if exist "%~dp0..\ThesisDefenseAssistant\models\faster-whisper-base" (
+    set PYARGS=%PYARGS% --model "%~dp0..\ThesisDefenseAssistant\models\faster-whisper-base" --precise-model "%~dp0..\ThesisDefenseAssistant\models\faster-whisper-small"
+  )
+)
+
+echo [3/3] URL : %DEFENSE_SERVER_URL%
+if defined DEFENSE_ROOM echo       ROOM: %DEFENSE_ROOM%
+if defined PYARGS echo       ARGS: %PYARGS%
+if not exist "%~dp0models" if not exist "%~dp0..\ThesisDefenseAssistant\models\faster-whisper-base" echo       NOTE: no models\ here; Whisper will download on first run.
 echo.
 
 if /i "%NOETIX_DRYRUN%"=="1" (
-  echo DRYRUN command: %PY% -u "%~dp0tools\loopback_whisper.py" %ARGS%
+  echo DRYRUN command: %PY% -u "%~dp0tools\loopback_whisper.py" %PYARGS%
   exit /b 0
 )
 
 echo Starting loopback capture. KEEP THIS WINDOW OPEN. Press Ctrl+C to stop.
 echo.
-%PY% -u "%~dp0tools\loopback_whisper.py" %ARGS% %3 %4 %5 %6
+%PY% -u "%~dp0tools\loopback_whisper.py" %PYARGS%
 echo.
 echo Agent stopped.
 pause
