@@ -105,6 +105,7 @@
             <span class="stream-tag" id="streamTag" hidden>正在调用大模型…</span>
           </div>
           <div class="answer-tools">
+            <button class="btn btn-ghost btn-sm" id="focusModeBtn">专注模式</button>
             <button class="btn btn-ghost btn-sm" id="stopBtn" hidden>停止生成</button>
             <button class="btn btn-ghost btn-sm" id="copyBtn">复制</button>
             <button class="btn btn-ghost btn-sm" id="clearAnswerBtn">清空</button>
@@ -209,11 +210,14 @@
         </div>
 
         <label class="field full">
-          <span class="field-label">自定义系统提示词 <span class="muted">（留空使用内置「毕设答辩教练」提示词，最长 8000 字）</span></span>
-          <textarea id="customSystemPrompt" rows="7" placeholder="留空即使用内置答辩教练提示词…"></textarea>
+          <span class="field-label">自定义系统提示词 <span class="muted">（留空使用内置「资深计算机科学与技术专业老师」提示词，最长 8000 字）</span></span>
+          <textarea id="customSystemPrompt" rows="7" placeholder="留空即使用内置提示词：资深计算机科学与技术专业老师…"></textarea>
         </label>
         <div class="modal-actions">
-          <button class="link-btn" id="resetPromptBtn">恢复默认提示词</button>
+          <div class="action-group">
+            <button class="link-btn" id="loadBuiltinPromptBtn">查看 / 载入内置提示词</button>
+            <button class="link-btn" id="resetPromptBtn">恢复默认提示词</button>
+          </div>
           <div class="action-group">
             <button class="btn btn-ghost" id="testConnBtn">测试连接</button>
             <button class="btn btn-primary" id="saveSettingsBtn">保存设置</button>

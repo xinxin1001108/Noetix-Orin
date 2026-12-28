@@ -406,6 +406,15 @@ function friendlyListenError(message) {
   return raw;
 }
 
+function toggleFocusMode(force) {
+  const on = typeof force === 'boolean' ? force : !document.body.classList.contains('focus-mode');
+  document.body.classList.toggle('focus-mode', on);
+  const btn = $('focusModeBtn');
+  btn.textContent = on ? '退出专注' : '专注模式';
+  btn.className = on ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm';
+  if (on) $('answerBody').scrollTop = 0;
+}
+
 function syncPauseUI() {
   const btn = $('pauseListenBtn');
   if (!btn) return;
@@ -578,7 +587,14 @@ function bindEvents() {
     input.type = input.type === 'password' ? 'text' : 'password';
     $('toggleKeyBtn').textContent = input.type === 'password' ? '显示' : '隐藏';
   });
-  $('resetPromptBtn').addEventListener('click', () => { $('customSystemPrompt').value = ''; toast('已恢复默认提示词（保存后生效）'); });
+  $('resetPromptBtn').addEventListener('click', () => { $('customSystemPrompt').value = ''; toast('已恢复内置提示词（保存后生效）'); });
+  $('loadBuiltinPromptBtn').addEventListener('click', async () => {
+    try {
+      const s = state.settings || await api('/api/settings');
+      $('customSystemPrompt').value = s.builtinSystemPrompt || s.effectiveSystemPrompt || '';
+      toast('已载入内置提示词，可直接修改后保存；留空则始终使用内置版');
+    } catch (err) { toast(err.message, true); }
+  });
   $('saveSettingsBtn').addEventListener('click', saveSettings);
   $('testConnBtn').addEventListener('click', testConnection);
   $('switchApiBtn').addEventListener('click', async () => {
@@ -611,6 +627,12 @@ function bindEvents() {
   });
   $('listenStartBtn').addEventListener('click', toggleListening);
   $('pauseListenBtn').addEventListener('click', togglePause);
+  $('focusModeBtn').addEventListener('click', () => toggleFocusMode());
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && document.body.classList.contains('focus-mode') && $('settingsModal').hidden) {
+      toggleFocusMode(false);
+    }
+  });
   $('copyLoopbackCmdBtn').addEventListener('click', async () => {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText($('loopbackCmd').textContent);
