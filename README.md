@@ -81,14 +81,14 @@ python tools/loopback_whisper.py
 3. 要让代理指向线上或指定房间，在项目根目录建一个 `proxy.conf`（已被 `.gitignore` 排除）：
 
 ```
-url=https://thesis-defense-listen.app.Orin.host/?sharecode=5XDZZRLWKC
+url=https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC
 room=abc123
 ```
 
 也可用命名参数覆盖（**CMD 和 PowerShell 都写 `.\` 前缀**，PowerShell 默认不从当前目录加载命令）：
 
 ```bat
-.\start-loopback.bat --url "[https://.../?sharecode=...](https://thesis-defense-listen.app.Orin.host/?sharecode=5XDZZRLWKC)" --room abc123
+.\start-loopback.bat --url "[https://.../?sharecode=...](https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC)" --room abc123
 ```
 
 参数会原样传给 Python 脚本（如 `--beam-size 5`），配置文件的值只是默认值。非 Windows 或喜欢手动时，在**项目根目录**打开终端运行 `python -u tools/loopback_whisper.py --url "..." --room abc123`。
@@ -109,7 +109,7 @@ room=abc123
 
 ### 本次已发布的在线地址
 
-**https://thesis-defense-listen.app.Orin.host/?sharecode=5XDZZRLWKC**
+**https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC**
 
 链接中的 `sharecode` 是访问凭据，**不能删掉**；点页面右上角「**分享链接**」按钮复制时会自动带上它和你的房间码。可在 **设置—数据管理—应用** 中管理这个已发布的应用。
 
@@ -130,7 +130,7 @@ room=abc123
 线上页面的「本地 Whisper 代理」区域会按当前访问地址**自动生成启动命令**，形如：
 
 ```bat
-.\start-loopback.bat --url "https://thesis-defense-listen.app.Orin.host/?sharecode=5XDZZRLWKC" --room abc123
+.\start-loopback.bat --url "https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC" --room abc123
 ```
 
 在项目根目录打开 CMD 粘贴，或直接双击 `start-loopback.bat`（详细见上文「Windows 一键启动」）。非 Windows 用页面提示的 `python tools/loopback_whisper.py ...` 版本。命令里的 `sharecode` 会被自动附加到代理的每一个 API 请求，否则会被网关拒绝；前提是本机的 `soundcard` / `faster-whisper` 与本地模型已就绪（一键脚本会自动安装依赖）。
