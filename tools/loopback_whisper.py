@@ -48,6 +48,17 @@ def require_deps():
     if missing:
         raise RuntimeError(f"缺少依赖：{', '.join(missing)}；请先运行：pip install soundcard faster-whisper")
 
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUNDLED_MODEL = os.path.join(PROJECT_ROOT, "models", "faster-whisper-small")
+
+
+def default_model():
+    """优先使用本地预下载的离线模型，避免启动时联网下载。"""
+    if os.path.isfile(os.path.join(BUNDLED_MODEL, "model.bin")):
+        return BUNDLED_MODEL
+    return "small"
+
+
 SAMPLE_RATE = 16000
 FRAME_BYTES = 640  # 20 ms mono PCM16
 RMS_THRESHOLD = 0.0035
@@ -176,7 +187,8 @@ class LoopbackWhisperAgent:
 
     def load_model(self):
         print(f"[加载] 本地 Whisper 模型：{self.model_name}（device={self.device}, compute_type={self.compute_type}）")
-        print("[提示] 首次运行需下载模型；国内网络可设置 HF_ENDPOINT=https://hf-mirror.com 加速。")
+        if not os.path.isdir(self.model_name):
+            print("[提示] 首次运行需下载模型；国内网络可设置 HF_ENDPOINT=https://hf-mirror.com 加速。")
         self.model = WhisperModel(
             self.model_name,
             device=self.device,
@@ -261,9 +273,16 @@ class LoopbackWhisperAgent:
         print("[监听中] 请播放/说出老师的问题；Ctrl+C 退出。")
 
         try:
-            with loopback.record(samplerate=SAMPLE_RATE, numframes=320) as recorder:
+            # soundcard 0.4.x 使用 recorder() + .record()；旧版 0.3.x 使用 record(...) as + .read()
+            try:
+                ctx = loopback.recorder(samplerate=SAMPLE_RATE, channels=1)
+                read_frame = lambda rec: rec.record(320)
+            except AttributeError:
+                ctx = loopback.record(samplerate=SAMPLE_RATE, numframes=320)
+                read_frame = lambda rec: rec.read(320)
+            with ctx as recorder:
                 while not self.stop_event.is_set():
-                    data = recorder.read(320)
+                    data = read_frame(recorder)
                     if data is None or len(data) == 0:
                         segmenter.tick()
                         continue
@@ -289,13 +308,14 @@ class LoopbackWhisperAgent:
 def main():
     parser = argparse.ArgumentParser(description="Noetix-Orin 扬声器回路录音 + 本地 Whisper 转写代理")
     parser.add_argument("--url", default="http://127.0.0.1:3000", help="Web 服务地址")
-    parser.add_argument("--model", default="small", help="Whisper 模型：tiny/base/small/medium/large-v3-turbo 或本地路径")
+    parser.add_argument("--model", default=None, help="Whisper 模型：默认使用本地预装的 small；也可填 tiny/base/small/medium/large-v3-turbo 或本地路径")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--compute-type", default="int8", help="int8 / int8_float16 / float16 / float32")
     parser.add_argument("--token", default="", help="可选：DEFENSE_LOOPBACK_TOKEN 校验令牌")
     parser.add_argument("--vocabulary", default="", help="可选：论文题目与专业术语，提升中文识别准确率")
     parser.add_argument("--no-auto-answer", action="store_true", help="只推送转写文本，不自动触发回答")
     args = parser.parse_args()
+    args.model = args.model or default_model()
     try:
         LoopbackWhisperAgent(args).run()
     except RuntimeError as e:

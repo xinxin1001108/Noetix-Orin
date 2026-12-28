@@ -59,16 +59,16 @@ npm start
 **答辩现场流程（扬声器回路 + 本地 Whisper，推荐）**：
 
 ```bash
-# 仅首次：安装本地回路采集与 Whisper 依赖
-pip install soundcard faster-whisper
+# 仅首次：安装本地回路采集与 Whisper 依赖（注意 soundcard 需 0.4.6+ 以兼容 numpy 2.x）
+pip install "soundcard>=0.4.6" faster-whisper
 
-# 启动本地回环代理（模型可换 tiny / base / small / medium / large-v3-turbo）
-python tools/loopback_whisper.py --model small
+# 启动本地回环代理（自动优先加载本地 models/faster-whisper-small 离线模型）
+python tools/loopback_whisper.py
 ```
 
 然后：左侧上传答辩材料 → 顶部「实时听辨」（默认「扬声器回路 + 本地 Whisper」，界面会显示代理已连接）→ 播放老师提问 → 话音停顿后本地 Whisper 转写并自动调用你配置的大模型 API 流式生成回答 → **照着念即可**。可按需勾选「朗读参考回答」；识别有误差时直接改转写框后点「用这段文字生成回答」。
 
-> 国内下载 HuggingFace 模型慢时，可先执行 `set HF_ENDPOINT=https://hf-mirror.com`（PowerShell）再启动代理；GPU 机器可加 `--device cuda`。线下答辩无系统播放声音时，可切到「麦克风（线下）」。
+> 换用其他模型可加 `--model tiny / base / medium / large-v3-turbo`，此时国内下载慢可先设 `HF_ENDPOINT=https://hf-mirror.com`；GPU 机器可加 `--device cuda`。线下答辩无系统播放声音时，可切到「麦克风（线下）」。
 
 ---
 

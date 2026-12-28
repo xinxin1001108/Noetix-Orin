@@ -15,24 +15,26 @@
 需要 Windows 10/11 64 位、Python 3.9+，以及能正常播放声音的默认扬声器/耳机输出设备（不需要麦克风）：
 
 ```bash
-pip install soundcard faster-whisper
+pip install "soundcard>=0.4.6" faster-whisper
 ```
 
-> 若 HuggingFace 模型下载缓慢，可先设置国内镜像：`set HF_ENDPOINT=https://hf-mirror.com`（CMD）或 `$env:HF_ENDPOINT="https://hf-mirror.com"`（PowerShell）。有 NVIDIA 显卡可加 `--device cuda` 启用 GPU 推理。
+> 注意：`soundcard` 需 0.4.6 及以上版本，0.4.3 及更早版本与 numpy 2.x 不兼容（真实播放声音时会报 `numpy.fromstring` 移除错误）。国内 pip 下载慢可用镜像：`pip install -i https://mirrors.cloud.tencent.com/pypi/simple "soundcard>=0.4.6" faster-whisper`。
+>
+> 默认模型 `faster-whisper-small`（约 462 MB）可预先下载到 `models/faster-whisper-small/`（该目录已 gitignore，不随仓库分发），启动时代理会自动检测并直接加载离线模型，无需联网。若换用其他模型且 HuggingFace 下载缓慢，可设置 `HF_ENDPOINT=https://hf-mirror.com` 加速；有 NVIDIA 显卡可加 `--device cuda` 启用 GPU 推理。
 
 ### 0.2 启动本地回环代理
 
 先启动 Web 服务（`npm start`），再另开一个终端运行：
 
 ```bash
-python tools/loopback_whisper.py --model small
+python tools/loopback_whisper.py
 ```
 
 可选参数：
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--model` | `small` | Whisper 模型：`tiny` / `base` / `small` / `medium` / `large-v3-turbo` 或本地模型目录。越大模型中文越准、首次下载越大（small 约 460 MB，large-v3-turbo 约 1.5 GB） |
+| `--model` | 自动：优先 `models/faster-whisper-small`，否则 `small` | Whisper 模型：`tiny` / `base` / `small` / `medium` / `large-v3-turbo` 或本地模型目录。越大模型中文越准、首次下载越大（small 约 460 MB，large-v3-turbo 约 1.5 GB） |
 | `--device` | `auto` | `cpu` / `cuda`；参考项目使用 large-v3-turbo F16 + CUDA，本脚本默认 int8 CPU 即可运行 |
 | `--compute-type` | `int8` | 量化精度，CPU 推荐 `int8`，GPU 可用 `float16` |
 | `--vocabulary` | 空 | 论文题目、专业术语，作为 Whisper 的 `initial_prompt` 提升专有名词识别 |
@@ -217,7 +219,8 @@ ollama serve
 | 麦克风无反应 / 识别不到声音 | 检查系统默认麦克风与浏览器权限；线下环境建议关闭「麦克风降噪 / 回声消除」过强的设备；用系统录音机先确认麦克风正常 |
 | API 转写返回 401 / 404 | 检查 ASR 地址是否含 `/v1`、模型 ID 是否被服务商支持；DeepSeek 不提供 ASR，请用浏览器实时识别 |
 | 回环代理报找不到扬声器/设备 | 确认 Windows 默认播放设备正常且有声音输出；在「声音设置」中检查输出设备，不要选「不播放音频」 |
-| Whisper 模型下载慢或超时 | 设置 `HF_ENDPOINT=https://hf-mirror.com` 后重启代理；也可先用 `--model tiny` 验证链路 |
+| Whisper 模型下载慢或超时 | 预先把模型放到 `models/faster-whisper-small/`（自动离线加载）；或设置 `HF_ENDPOINT=https://hf-mirror.com` 后重启代理，也可先用 `--model tiny` 验证链路 |
+| 播放声音时报 `numpy.fromstring` / `ndarray.tostring` 错误 | `soundcard` 版本过旧与 numpy 2.x 不兼容，执行 `pip install -U "soundcard>=0.4.6"` 升级 |
 | 界面一直显示「本地 Whisper 代理：未启动」 | 确认 Web 服务先于代理启动、代理的 `--url` 与 Web 地址一致；若设置了 `DEFENSE_LOOPBACK_TOKEN`，两端需相同 |
 
 ---
