@@ -54,7 +54,8 @@ app.get('/api/health', (req, res) => {
     version: '1.0.0',
     documents: store.listDocuments().length,
     history: store.listHistory(200).length,
-    mode: settings.demoMode ? 'demo' : 'llm',
+    mode: store.isDemoMode(settings) ? 'demo' : 'llm',
+    apiConfigured: Boolean(String(settings.apiKey || '').trim()),
     models: { main: settings.model, vision: settings.visionModel || settings.model },
     asr: {
       engine: settings.asrEngine || 'browser',
@@ -212,10 +213,18 @@ app.delete('/api/documents/:id', (req, res) => {
 });
 
 app.post('/api/chat', async (req, res) => {
-  const { mode = 'qa', question = '', documentIds = [], minutes = 5 } = req.body || {};
+  const { mode = 'qa', question = '', documentIds = [], minutes = 5, live = false } = req.body || {};
   if (!MODE_META[mode]) return res.status(400).json({ error: `不支持的模式：${mode}` });
 
   const settings = store.getSettings();
+  // 实时听辨场景：限制口述篇幅与生成上限，让老师提问后更快拿到可照念的回答
+  const chatSettings = live
+    ? {
+        ...settings,
+        answerWordLimit: Math.min(Number(settings.answerWordLimit) || 700, 350),
+        maxTokens: Math.min(Number(settings.maxTokens) || 1600, 800),
+      }
+    : settings;
   const context = selectContext({ documentIds, mode, question });
   // 供演示模式逐页讲稿使用
   context.pageTitlesByDoc = {};
@@ -238,8 +247,8 @@ app.post('/api/chat', async (req, res) => {
   sse(res, 'meta', {
     mode,
     modeLabel: MODE_META[mode].label,
-    model: settings.demoMode ? '演示模式（本地模板）' : settings.model,
-    demoMode: settings.demoMode,
+    model: store.isDemoMode(settings) ? '演示模式（本地模板）' : settings.model,
+    demoMode: store.isDemoMode(settings),
     documents: context.documents.map((d) => d.name),
     excerpts: context.excerpts.map((e) => ({ docName: e.docName, location: e.location })),
     selectedChunks: context.selectedChunks,
@@ -253,7 +262,7 @@ app.post('/api/chat', async (req, res) => {
       context,
       question,
       minutes,
-      settings,
+      settings: chatSettings,
       signal: controller.signal,
       onDelta: (delta) => {
         full += delta;
@@ -265,8 +274,8 @@ app.post('/api/chat', async (req, res) => {
       modeLabel: MODE_META[mode].label,
       question: question || `${MODE_META[mode].label}${mode === 'self_intro' ? `（${minutes} 分钟）` : ''}`,
       answer,
-      model: settings.demoMode ? '演示模式' : settings.model,
-      demoMode: settings.demoMode,
+      model: store.isDemoMode(settings) ? '演示模式' : settings.model,
+      demoMode: store.isDemoMode(settings),
       sources: context.excerpts.map((e) => `${e.docName} · ${e.location}`),
     });
     sse(res, 'done', { chars: full.length });

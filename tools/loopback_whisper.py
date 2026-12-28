@@ -49,14 +49,16 @@ def require_deps():
         raise RuntimeError(f"缺少依赖：{', '.join(missing)}；请先运行：pip install soundcard faster-whisper")
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BUNDLED_MODEL = os.path.join(PROJECT_ROOT, "models", "faster-whisper-small")
+MODELS_DIR = os.path.join(PROJECT_ROOT, "models")
 
 
 def default_model():
-    """优先使用本地预下载的离线模型，避免启动时联网下载。"""
-    if os.path.isfile(os.path.join(BUNDLED_MODEL, "model.bin")):
-        return BUNDLED_MODEL
-    return "small"
+    """优先使用本地预下载的离线模型；实时听辨默认 base（速度约为 small 的 3 倍）。"""
+    for name in ("faster-whisper-base", "faster-whisper-small", "faster-whisper-tiny"):
+        path = os.path.join(MODELS_DIR, name)
+        if os.path.isfile(os.path.join(path, "model.bin")):
+            return path
+    return "base"
 
 
 SAMPLE_RATE = 16000
@@ -158,6 +160,8 @@ class LoopbackWhisperAgent:
         self.model_name = args.model
         self.device = args.device
         self.compute_type = args.compute_type
+        self.beam_size = args.beam_size
+        self.cpu_threads = args.cpu_threads
         self.vocabulary = args.vocabulary or ""
         self.model = None
         self.backend = ""
@@ -193,6 +197,7 @@ class LoopbackWhisperAgent:
             self.model_name,
             device=self.device,
             compute_type=self.compute_type,
+            cpu_threads=self.cpu_threads,
             download_root=os.environ.get("HF_HOME"),
         )
         self.backend = "cuda" if self.device == "cuda" else "cpu"
@@ -229,10 +234,18 @@ class LoopbackWhisperAgent:
                 continue
             try:
                 audio = pcm_to_float32(pcm)
+                # 去掉尾部静音帧，减少无效推理（VAD 分段会附带约 0.5s 静音）
+                tail = len(audio)
+                while tail > SAMPLE_RATE // 5:
+                    window = audio[tail - FRAME_BYTES // 2:tail]
+                    if float(np.sqrt(np.mean(window ** 2))) >= RMS_THRESHOLD:
+                        break
+                    tail -= FRAME_BYTES // 2
                 segments, _ = self.model.transcribe(
-                    audio,
+                    audio[:max(tail + FRAME_BYTES // 2, SAMPLE_RATE // 5)],
                     language="zh",
-                    beam_size=5,
+                    beam_size=self.beam_size,
+                    temperature=0,
                     vad_filter=False,
                     initial_prompt=self.vocabulary or None,
                     condition_on_previous_text=False,
@@ -308,9 +321,11 @@ class LoopbackWhisperAgent:
 def main():
     parser = argparse.ArgumentParser(description="Noetix-Orin 扬声器回路录音 + 本地 Whisper 转写代理")
     parser.add_argument("--url", default="http://127.0.0.1:3000", help="Web 服务地址")
-    parser.add_argument("--model", default=None, help="Whisper 模型：默认使用本地预装的 small；也可填 tiny/base/small/medium/large-v3-turbo 或本地路径")
+    parser.add_argument("--model", default=None, help="Whisper 模型：默认使用本地预装的 base（最快实时）；也可填 tiny/small/medium/large-v3-turbo 或本地路径")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--compute-type", default="int8", help="int8 / int8_float16 / float16 / float32")
+    parser.add_argument("--beam-size", type=int, default=1, help="解码束宽，实时场景用 1（贪婪解码，最快）；填 5 可略提准确率")
+    parser.add_argument("--cpu-threads", type=int, default=4, help="CPU 推理线程数（默认 4，过高反而变慢）")
     parser.add_argument("--token", default="", help="可选：DEFENSE_LOOPBACK_TOKEN 校验令牌")
     parser.add_argument("--vocabulary", default="", help="可选：论文题目与专业术语，提升中文识别准确率")
     parser.add_argument("--no-auto-answer", action="store_true", help="只推送转写文本，不自动触发回答")

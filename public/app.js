@@ -1,40 +1,21 @@
 'use strict';
 
+/**
+ * Noetix-Orin 实时听辨工作台
+ * 链路：扬声器回路 + 本地 Whisper 转写 → SSE 推送 → 调用用户配置的大模型 API → 流式口述回答
+ * 上传的 PPT/PDF/Word 仅作为模型了解「我的毕设做了什么」的上下文。
+ */
+
 const $ = (id) => document.getElementById(id);
-
-const MODE_DESC = {
-  listen: '扬声器回路录音 + 本地 Whisper 转写老师提问 → 调用你的 API 生成可直接照念的回答。',
-  mock: '模拟评委自动出题，给出参考回答、追问预备与扣分点。',
-  qa: '围绕上传材料回答任意答辩问题，并标注文档页码来源。',
-  self_intro: '按 3 / 5 / 10 分钟生成可直接口播的答辩开场自述稿。',
-  slide_script: '按 PPT 页码顺序生成逐页讲稿、过渡语与可能追问。',
-  risk_review: '站在评委视角做压力测试，预判高频质疑与补强建议。',
-  summary: '提炼研究背景、方法、创新点、关键结果与材料缺口。',
-};
-
-const QUICK_QUESTIONS = [
-  '你的毕业设计解决了什么问题？创新点在哪里？',
-  '为什么选择这个技术路线，有没有对比过其他方案？',
-  '实验结果如何验证？指标提升来自哪个模块？',
-  '你个人独立完成的部分有哪些？',
-  '这个系统有哪些局限性？下一步怎么改进？',
-  '如果换成更大规模的数据，你的方案还成立吗？',
-];
 
 const state = {
   docs: [],
   selected: new Set(),
-  mode: 'listen',
-  minutes: 5,
   settings: null,
   generating: false,
   abortController: null,
-  history: [],
   lastSources: [],
   lastAnswerText: '',
-  timerSeconds: 0,
-  timerRunning: false,
-  timerHandle: null,
   listenSource: 'loopback',
   listenEngine: 'browser',
   transcriptHistory: [],
@@ -77,7 +58,6 @@ function renderMarkdown(text) {
       html += `<li>${line}</li>`;
       continue;
     }
-    if (/^---+$/.test(line)) { closeList(); html += '<hr />'; continue; }
     if (!line.trim()) { closeList(); continue; }
     closeList();
     html += `<p>${line.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/`([^`]+)`/g, '<code>$1</code>')}</p>`;
@@ -92,11 +72,6 @@ function formatSize(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function formatTime(iso) {
-  try { return new Date(iso).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }); }
-  catch (_) { return ''; }
-}
-
 async function api(url, options = {}) {
   const res = await fetch(url, options);
   const data = await res.json().catch(() => ({}));
@@ -106,23 +81,23 @@ async function api(url, options = {}) {
 
 // ---------- 初始化 ----------
 async function init() {
-  renderQuickQuestions();
   bindEvents();
   initListening();
-  await Promise.all([loadSettings(), loadDocs(), loadHistory(), loadHealth()]);
+  await Promise.all([loadSettings(), loadDocs(), loadHealth()]);
 }
 
 async function loadHealth() {
-  const h = await api('/api/health');
-  updateStatus(h);
+  updateStatus(await api('/api/health'));
 }
 
 function updateStatus(h) {
-  const pill = $('statusPill');
-  pill.className = `status-pill${h.mode === 'demo' ? ' demo' : ''}`;
-  $('statusText').textContent = h.mode === 'demo'
-    ? '演示模式 · 待配置模型'
-    : `大模型就绪 · ${h.models.main}`;
+  const real = h.mode === 'llm';
+  $('statusPill').className = `status-pill${real ? '' : ' demo'}`;
+  $('statusText').textContent = real ? `大模型就绪 · ${h.models.main}` : '演示模式 · 未调用 API';
+  const badge = $('apiState');
+  badge.className = `api-state ${real ? 'online' : 'offline'}`;
+  badge.textContent = real ? `真实 API · ${h.models.main}` : '演示模式 · 请填入 API Key';
+  $('switchApiBtn').hidden = real;
 }
 
 async function loadSettings() {
@@ -143,8 +118,6 @@ async function loadSettings() {
   $('customSystemPrompt').value = s.customSystemPrompt || '';
   $('asrBaseUrl').value = s.asrBaseUrl || '';
   $('asrModel').value = s.asrModel || '';
-  $('asrApiKey').value = '';
-  $('asrApiKey').placeholder = s.hasAsrApiKey ? `已保存：${s.asrApiKeyMasked}（留空表示不修改）` : 'sk-...（可选，留空复用主 Key）';
   $('autoAnswerToggle').checked = s.autoAnswer !== false;
   $('speakAnswerToggle').checked = Boolean(s.speakAnswer);
   state.listenEngine = s.asrEngine === 'api' ? 'api' : 'browser';
@@ -153,24 +126,18 @@ async function loadSettings() {
 
 async function loadDocs() {
   state.docs = await api('/api/documents');
-  // 保留已有勾选，新文档默认勾选
   const known = new Set(state.docs.map((d) => d.id));
   for (const id of Array.from(state.selected)) if (!known.has(id)) state.selected.delete(id);
-  for (const d of state.docs) {
-    if (!state.selected.has(d.id) && state._initializedDocs) state.selected.add(d.id);
-  }
-  state._initializedDocs = true;
   if (!state.selected.size) state.docs.forEach((d) => state.selected.add(d.id));
   renderDocs();
 }
 
 function renderDocs() {
   $('docCount').textContent = `${state.docs.length} 份`;
-  $('contextInfo').textContent = `已选 ${state.selected.size} / ${state.docs.length} 份材料`;
   $('selectAllDocs').checked = state.docs.length > 0 && state.selected.size === state.docs.length;
   const list = $('docList');
   if (!state.docs.length) {
-    list.innerHTML = '<div class="empty-hint">上传论文、PPT 或开题报告后，回答将严格依据材料内容生成并标注页码。</div>';
+    list.innerHTML = '<div class="empty-hint">上传论文、PPT 或开题报告后，模型会据此知道你做了什么。</div>';
     return;
   }
   list.innerHTML = state.docs.map((d) => `
@@ -193,7 +160,7 @@ async function uploadFiles(fileList) {
   const files = Array.from(fileList || []);
   if (!files.length) return;
   const status = $('uploadStatus');
-  status.innerHTML = files.map((f) => `<div class="upload-item" data-name="${escapeHtml(f.name)}"><span>解析中：${escapeHtml(f.name)}</span><span>…</span></div>`).join('');
+  status.innerHTML = files.map((f) => `<div class="upload-item"><span>解析中：${escapeHtml(f.name)}</span><span>…</span></div>`).join('');
   const form = new FormData();
   files.forEach((f) => form.append('files', f));
   try {
@@ -204,14 +171,13 @@ async function uploadFiles(fileList) {
         : `<div class="upload-item error"><span>失败：${escapeHtml(r.name)}</span><span>${escapeHtml(r.error)}</span></div>`
     ).join('');
     await loadDocs();
-    loadHealth();
     if (data.okCount) toast(`成功解析 ${data.okCount} 份文件${data.failCount ? `，${data.failCount} 份失败` : ''}`);
   } catch (err) {
     status.innerHTML = '';
     toast(err.message, true);
   } finally {
     $('fileInput').value = '';
-    setTimeout(() => { if (status.textContent.includes('已解析') || status.textContent.includes('失败')) status.innerHTML = ''; }, 9000);
+    setTimeout(() => { status.innerHTML = ''; }, 9000);
   }
 }
 
@@ -225,24 +191,16 @@ async function viewDoc(id) {
   } catch (err) { toast(err.message, true); }
 }
 
-// ---------- 流式生成 ----------
+// ---------- 真实大模型流式回答 ----------
 function setGenerating(flag) {
   state.generating = flag;
-  $('generateBtn').disabled = flag;
-  $('generateBtn').textContent = flag ? '生成中…' : '开始生成';
   $('stopBtn').hidden = !flag;
   $('streamTag').hidden = !flag;
 }
 
-function setAnswerText(text, modeLabel, modelLabel) {
-  $('answerModeBadge').textContent = modeLabel || modeName(state.mode);
+function setAnswerText(text, modelLabel) {
   if (modelLabel) $('answerModelTag').textContent = modelLabel;
   $('answerBody').innerHTML = text ? renderMarkdown(text) : '<div class="placeholder">已清空回答。</div>';
-  $('answerBody').scrollTop = $('answerBody').scrollHeight;
-}
-
-function modeName(mode) {
-  return { listen: '实时听辨', mock: '模拟评委', qa: '自由提问', self_intro: '答辩自述稿', slide_script: 'PPT 逐页讲稿', risk_review: '质疑与薄弱点', summary: '材料摘要' }[mode] || mode;
 }
 
 function renderSources(sources) {
@@ -250,14 +208,13 @@ function renderSources(sources) {
   const bar = $('sourcesBar');
   if (!sources || !sources.length) { bar.hidden = true; bar.innerHTML = ''; return; }
   bar.hidden = false;
-  bar.innerHTML = '<span class="sources-label">引用片段：</span>' +
+  bar.innerHTML = '<span class="sources-label">依据材料：</span>' +
     sources.slice(0, 10).map((s) => `<span class="source-chip">${escapeHtml(s.docName)} · ${escapeHtml(s.location)}</span>`).join('');
 }
 
 function speakText(text) {
   if (!('speechSynthesis' in window)) return;
   const clean = String(text || '')
-    .replace(/^【演示模式[^\n]*\n[^\n]*\n?/m, '')
     .replace(/（来源：[^）]*）/g, '')
     .replace(/[#*`>【】]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -273,22 +230,25 @@ function speakText(text) {
   } catch (_) { /* 浏览器不支持朗读时忽略 */ }
 }
 
-async function generate(options = {}) {
-  if (state.generating) return;
-  const question = options.question !== undefined ? options.question : $('questionInput').value.trim();
-  const mode = options.mode || state.mode;
-  const documentIds = Array.from(state.selected);
+async function generate(question) {
+  const q = String(question || '').trim();
+  if (state.generating) {
+    // 老师连续提问时，取消上一题的生成，优先回答最新问题
+    state.abortController?.abort();
+  }
   const controller = new AbortController();
   state.abortController = controller;
   setGenerating(true);
-  setAnswerText('', modeName(mode), '连接中…');
+  $('answerQuestion').hidden = !q;
+  $('answerQuestion').textContent = q ? `老师提问：${q}` : '';
+  setAnswerText('', '连接中…');
   renderSources([]);
   let full = '';
   try {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode, question, documentIds, minutes: state.minutes }),
+      body: JSON.stringify({ mode: 'qa', question: q, documentIds: Array.from(state.selected), live: true }),
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -298,7 +258,6 @@ async function generate(options = {}) {
     const reader = res.body.getReader();
     const decoder = new TextDecoder('utf8');
     let buffer = '';
-    let latest = '';
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -306,10 +265,9 @@ async function generate(options = {}) {
       const blocks = buffer.split('\n\n');
       buffer = blocks.pop() || '';
       for (const block of blocks) {
-        const lines = block.split('\n');
         let event = 'message';
         let data = '';
-        for (const line of lines) {
+        for (const line of block.split('\n')) {
           if (line.startsWith('event:')) event = line.slice(6).trim();
           else if (line.startsWith('data:')) data += line.slice(5).trim();
         }
@@ -319,49 +277,34 @@ async function generate(options = {}) {
         if (event === 'meta') {
           $('answerModelTag').textContent = payload.model;
           renderSources(payload.excerpts);
-          $('answerModeBadge').textContent = payload.modeLabel;
+          if (payload.demoMode) setListenStatus('警告：当前为演示模式，未调用真实 API', 'error');
         } else if (event === 'delta') {
           full += payload.content || '';
           setAnswerText(full);
+          $('answerBody').scrollTop = $('answerBody').scrollHeight;
         } else if (event === 'error') {
           toast(payload.message || '生成失败', true);
-          if (!full) setAnswerText(`> 生成失败：${payload.message}`, '错误', '');
+          if (!full) setAnswerText(`> 生成失败：${payload.message}`, '');
         }
       }
     }
     if (full) {
-      latest = full;
       state.lastAnswerText = full;
+      $('answerBody').scrollTop = 0;
       if ($('speakAnswerToggle').checked) speakText(full);
-      await loadHistory();
     }
   } catch (err) {
     if (err.name !== 'AbortError') {
       toast(err.message, true);
-      if (!full) setAnswerText(`> 请求失败：${err.message}`, '错误', '');
+      if (!full) setAnswerText(`> 请求失败：${err.message}`, '');
     }
   } finally {
     setGenerating(false);
     state.abortController = null;
-    if (latest) $('answerBody').scrollTop = 0;
   }
 }
 
-async function loadHistory() {
-  state.history = await api('/api/history');
-  const list = $('historyList');
-  if (!state.history.length) {
-    list.innerHTML = '<div class="empty-hint">生成一次回答后，记录会保存在本机。</div>';
-    return;
-  }
-  list.innerHTML = state.history.map((h) => `
-    <div class="history-item" data-history-id="${h.id}">
-      <div class="h-top"><span>${escapeHtml(h.modeLabel || h.mode)}</span><span class="h-time">${formatTime(h.createdAt)}</span></div>
-      <div class="h-q">${escapeHtml(h.question)}</div>
-    </div>`).join('');
-}
-
-// ---------- 设置与弹窗 ----------
+// ---------- 设置 ----------
 function openSettings() {
   loadSettings();
   $('testResult').hidden = true;
@@ -388,15 +331,11 @@ async function saveSettings() {
   };
   const key = $('apiKey').value.trim();
   if (key) payload.apiKey = key;
-  const asrKey = $('asrApiKey').value.trim();
-  if (asrKey) payload.asrApiKey = asrKey;
   try {
-    const s = await api('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-    state.settings = s;
+    await api('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     await loadSettings();
-    const h = await api('/api/health');
-    updateStatus(h);
-    toast('设置已保存到本机');
+    updateStatus(await api('/api/health'));
+    toast('设置已保存，回答将调用你的 API');
     $('settingsModal').hidden = true;
   } catch (err) { toast(err.message, true); }
 }
@@ -408,7 +347,6 @@ async function testConnection() {
   btn.textContent = '测试中…';
   box.hidden = true;
   try {
-    // 先保存当前表单，保证测试使用最新输入
     const key = $('apiKey').value.trim();
     await api('/api/settings', {
       method: 'POST',
@@ -416,10 +354,7 @@ async function testConnection() {
       body: JSON.stringify({
         apiBaseUrl: $('apiBaseUrl').value.trim(),
         model: $('model').value.trim(),
-        visionModel: $('visionModel').value.trim(),
-        demoMode: $('demoMode').checked,
-        jsonMode: $('jsonMode').checked,
-        useMaxCompletionTokens: $('useMaxCompletionTokens').checked,
+        demoMode: false,
         ...(key ? { apiKey: key } : {}),
       }),
     });
@@ -427,8 +362,7 @@ async function testConnection() {
     box.className = `test-result ${r.ok ? 'ok' : 'fail'}`;
     box.textContent = `${r.ok ? '连接成功' : '连接失败'}｜模型：${r.model}｜${r.message}`;
     box.hidden = false;
-    const h = await api('/api/health');
-    updateStatus(h);
+    updateStatus(await api('/api/health'));
   } catch (err) {
     box.className = 'test-result fail';
     box.textContent = err.message;
@@ -459,16 +393,8 @@ function renderLevel(rms) {
 function syncListenEngineUI() {
   document.querySelectorAll('#asrEngineGroup .seg').forEach((s) => s.classList.toggle('active', s.dataset.engine === state.listenEngine));
   if (state.listener) state.listener.setEngine(state.listenEngine);
+  $('asrEngineGroup').hidden = state.listenSource !== 'mic';
   $('loopbackGuide').hidden = state.listenSource !== 'loopback';
-  const hints = {
-    loopback: '主链路复刻参考项目：扬声器回路录音 + 本地 Whisper 离线转写 → 调用你配置的大模型 API 生成口述回答；线下无会议音频时可切到「麦克风（线下）」。',
-    mic: state.listenEngine === 'browser'
-      ? '麦克风音频默认在浏览器内实时识别（Chrome / Edge 免费），回答由你在「模型设置」中配置的大模型 API 生成。'
-      : '麦克风音频切片会发往你在「模型设置 → 语音转写」中配置的 OpenAI 兼容接口；未配置 ASR Key 时复用主模型 Key。',
-    tab: '共享会议/标签页时请勾选「同时分享标签页音频」，并把「语音转写」切到「API 转写」。',
-    file: '选择本地音频文件（wav / mp3 / webm 等）直接转写并生成回答，适合复盘老师提问。',
-  };
-  $('listenHint').textContent = hints[state.listenSource] || hints.mic;
 }
 
 function renderTranscriptHistory() {
@@ -486,11 +412,8 @@ function onTranscript(text, source) {
   state.transcriptHistory.unshift({ text, source, at: new Date().toISOString() });
   state.transcriptHistory = state.transcriptHistory.slice(0, 30);
   renderTranscriptHistory();
-  if ($('autoAnswerToggle').checked) {
-    generate({ mode: 'qa', question: text });
-  } else {
-    toast('已识别到老师提问，可点「用这段文字生成回答」');
-  }
+  if ($('autoAnswerToggle').checked) generate(text);
+  else toast('已识别到老师提问，可点「用这段文字生成回答」');
 }
 
 function initListening() {
@@ -507,7 +430,8 @@ function initListening() {
   state.listener.connectLoopback((agent) => {
     const el = $('loopbackState');
     if (agent?.online) {
-      el.textContent = `本地 Whisper 代理：已连接${agent.model ? ` · ${agent.model}` : ''}${agent.backend ? ` (${agent.backend})` : ''}`;
+      const model = String(agent.model || '').split(/[\\/]/).pop();
+      el.textContent = `本地 Whisper 代理：已连接${model ? ` · ${model}` : ''}${agent.backend ? ` (${agent.backend})` : ''}`;
       el.className = 'loopback-state online';
     } else {
       el.textContent = '本地 Whisper 代理：未启动';
@@ -516,7 +440,7 @@ function initListening() {
   });
 }
 
-async function toggleListening() {
+function toggleListening() {
   if (state.listening) {
     state.listener.stop();
     state.listening = false;
@@ -530,54 +454,14 @@ async function toggleListening() {
     setListenStatus(online ? '本地 Whisper 已连接，等待老师说话…' : '请先在终端启动本地 Whisper 回环代理（见上方命令）', online ? 'live' : 'error');
     return;
   }
-  if (state.listenSource === 'file') {
-    $('audioFileInput').click();
-    return;
-  }
-  try {
-    await state.listener.start();
+  state.listener.start().then(() => {
     state.listening = true;
     $('listenStartBtn').textContent = '停止监听';
     $('listenStartBtn').className = 'btn btn-ghost';
-  } catch (err) {
+  }).catch((err) => {
     setListenStatus(err.message, 'error');
     toast(err.message, true);
-  }
-}
-
-async function handleAudioFile(file) {
-  if (!file) return;
-  setListenStatus(`转写音频文件：${file.name}`, 'live');
-  try {
-    await state.listener.transcribeFile(file);
-  } catch (err) {
-    setListenStatus(err.message, 'error');
-    toast(err.message, true);
-  } finally {
-    $('audioFileInput').value = '';
-  }
-}
-
-// ---------- 计时器 ----------
-function renderTimer() {
-  const m = String(Math.floor(state.timerSeconds / 60)).padStart(2, '0');
-  const s = String(state.timerSeconds % 60).padStart(2, '0');
-  $('timerDisplay').textContent = `${m}:${s}`;
-  $('timerToggleBtn').textContent = state.timerRunning ? '暂停' : '开始';
-}
-function toggleTimer() {
-  state.timerRunning = !state.timerRunning;
-  if (state.timerRunning) {
-    state.timerHandle = setInterval(() => { state.timerSeconds += 1; renderTimer(); }, 1000);
-  } else {
-    clearInterval(state.timerHandle);
-  }
-  renderTimer();
-}
-
-function renderQuickQuestions() {
-  $('quickQuestions').innerHTML = QUICK_QUESTIONS.map((q) =>
-    `<button class="quick-q" data-q="${escapeHtml(q)}">${escapeHtml(q)}</button>`).join('');
+  });
 }
 
 // ---------- 事件绑定 ----------
@@ -621,36 +505,6 @@ function bindEvents() {
     toast('已清空资料库');
   });
 
-  $('modeTabs').addEventListener('click', (e) => {
-    const tab = e.target.closest('.mode-tab');
-    if (!tab) return;
-    const prevMode = state.mode;
-    state.mode = tab.dataset.mode;
-    if (prevMode === 'listen' && state.mode !== 'listen' && state.listening) toggleListening();
-    document.querySelectorAll('.mode-tab').forEach((t) => t.classList.toggle('active', t === tab));
-    $('modeDesc').textContent = MODE_DESC[state.mode];
-    $('answerModeBadge').textContent = modeName(state.mode);
-    $('listenPanel').hidden = state.mode !== 'listen';
-    document.querySelector('.composer').hidden = state.mode === 'listen';
-    $('questionRow').hidden = state.mode === 'self_intro' || state.mode === 'slide_script' || state.mode === 'summary' || state.mode === 'risk_review';
-    $('minutesRow').hidden = state.mode !== 'self_intro';
-    $('questionInput').placeholder = state.mode === 'mock'
-      ? '输入想让评委追问的方向（留空则自动围绕材料出题）…'
-      : '输入答辩问题（基于上传材料作答，并标注来源页码）…';
-  });
-
-  $('minutesGroup').addEventListener('click', (e) => {
-    const seg = e.target.closest('.seg');
-    if (!seg) return;
-    state.minutes = Number(seg.dataset.minutes);
-    document.querySelectorAll('#minutesGroup .seg').forEach((s) => s.classList.toggle('active', s === seg));
-  });
-
-  $('generateBtn').addEventListener('click', () => generate());
-  $('stopBtn').addEventListener('click', () => { state.abortController?.abort(); toast('已停止生成'); });
-  $('questionInput').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); generate(); }
-  });
   $('copyBtn').addEventListener('click', async () => {
     const text = $('answerBody').innerText;
     if (!text || text.includes('已清空')) return toast('暂无可复制内容', true);
@@ -659,32 +513,11 @@ function bindEvents() {
   });
   $('clearAnswerBtn').addEventListener('click', () => {
     $('answerBody').innerHTML = '<div class="placeholder">已清空回答。</div>';
+    $('answerQuestion').hidden = true;
     $('answerModelTag').textContent = '待生成';
     renderSources([]);
   });
-
-  $('quickQuestions').addEventListener('click', (e) => {
-    const btn = e.target.closest('.quick-q');
-    if (!btn) return;
-    document.querySelector('.mode-tab[data-mode="qa"]').click();
-    $('questionInput').value = btn.dataset.q;
-    $('questionInput').focus();
-  });
-  $('historyList').addEventListener('click', (e) => {
-    const item = e.target.closest('.history-item');
-    if (!item) return;
-    const h = state.history.find((x) => x.id === item.dataset.historyId);
-    if (!h) return;
-    setAnswerText(h.answer, h.modeLabel, h.model);
-    renderSources((h.sources || []).map((s) => ({ docName: s.split(' · ')[0], location: s.split(' · ')[1] || '' })));
-    $('answerBody').scrollTop = 0;
-  });
-  $('clearHistoryBtn').addEventListener('click', async () => {
-    if (!state.history.length || !confirm('确定清空全部演练记录？')) return;
-    await api('/api/history', { method: 'DELETE' });
-    await loadHistory();
-    toast('已清空记录');
-  });
+  $('stopBtn').addEventListener('click', () => { state.abortController?.abort(); toast('已停止生成'); });
 
   $('openSettingsBtn').addEventListener('click', openSettings);
   $('closeSettingsBtn').addEventListener('click', () => { $('settingsModal').hidden = true; });
@@ -708,16 +541,12 @@ function bindEvents() {
   $('resetPromptBtn').addEventListener('click', () => { $('customSystemPrompt').value = ''; toast('已恢复默认提示词（保存后生效）'); });
   $('saveSettingsBtn').addEventListener('click', saveSettings);
   $('testConnBtn').addEventListener('click', testConnection);
-
-  $('timerToggleBtn').addEventListener('click', toggleTimer);
-  $('timerResetBtn').addEventListener('click', () => {
-    state.timerRunning = false;
-    clearInterval(state.timerHandle);
-    state.timerSeconds = 0;
-    renderTimer();
+  $('switchApiBtn').addEventListener('click', async () => {
+    await api('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ demoMode: false }) });
+    updateStatus(await api('/api/health'));
+    toast('已切换为真实大模型 API');
   });
 
-  // 实时听辨事件
   $('audioSourceGroup').addEventListener('click', (e) => {
     const seg = e.target.closest('.seg');
     if (!seg) return;
@@ -725,10 +554,7 @@ function bindEvents() {
     state.listenSource = seg.dataset.source;
     document.querySelectorAll('#audioSourceGroup .seg').forEach((s) => s.classList.toggle('active', s === seg));
     state.listener.setSource(state.listenSource);
-    $('listenStartBtn').textContent = {
-      loopback: '查看本地代理状态',
-      file: '选择音频文件转写',
-    }[state.listenSource] || '开始监听老师说话';
+    $('listenStartBtn').textContent = state.listenSource === 'loopback' ? '查看本地代理状态' : '开始监听老师说话';
     syncListenEngineUI();
   });
   $('asrEngineGroup').addEventListener('click', (e) => {
@@ -738,26 +564,21 @@ function bindEvents() {
     state.listenEngine = seg.dataset.engine;
     syncListenEngineUI();
     api('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ asrEngine: state.listenEngine }),
     }).catch(() => {});
   });
   $('listenStartBtn').addEventListener('click', toggleListening);
   $('copyLoopbackCmdBtn').addEventListener('click', async () => {
-    const cmd = $('loopbackCmd').textContent;
     if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(cmd);
+      await navigator.clipboard.writeText($('loopbackCmd').textContent);
       toast('启动命令已复制，在终端粘贴运行即可');
-    } else {
-      toast('请手动复制上方命令', true);
-    }
+    } else toast('请手动复制上方命令', true);
   });
-  $('audioFileInput').addEventListener('change', (e) => handleAudioFile(e.target.files?.[0]));
   $('retryTranscriptBtn').addEventListener('click', () => {
     const text = $('transcriptInput').value.trim();
     if (!text) return toast('暂无转写文本', true);
-    generate({ mode: 'qa', question: text });
+    generate(text);
   });
   $('transcriptHistory').addEventListener('click', (e) => {
     const chip = e.target.closest('.transcript-chip');
@@ -779,13 +600,6 @@ function bindEvents() {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ speakAnswer: e.target.checked }),
     }).catch(() => {});
-  });
-  document.querySelector('.asr-presets')?.addEventListener('click', (e) => {
-    const btn = e.target.closest('.preset-btn');
-    if (!btn) return;
-    $('asrBaseUrl').value = btn.dataset.asrBase;
-    $('asrModel').value = btn.dataset.asrModel;
-    toast(`已填入 ${btn.textContent} 转写预设`);
   });
 }
 

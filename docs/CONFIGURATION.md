@@ -1,6 +1,6 @@
 # Noetix-Orin（Qianshuo·Wang）配置指南
 
-本指南说明如何把系统从「演示模式」切换为真实大模型驱动，如何配置麦克风听辨老师提问，以及如何按自己的场景调整模型、提示词和参数。
+本指南说明如何配置为真实大模型驱动、如何启动扬声器回路 + 本地 Whisper 听辨老师提问，以及如何调整识别速度与提示词参数。界面只保留「实时听辨 + 上传材料 + 回答区」。
 
 ---
 
@@ -20,7 +20,9 @@ pip install "soundcard>=0.4.6" faster-whisper
 
 > 注意：`soundcard` 需 0.4.6 及以上版本，0.4.3 及更早版本与 numpy 2.x 不兼容（真实播放声音时会报 `numpy.fromstring` 移除错误）。国内 pip 下载慢可用镜像：`pip install -i https://mirrors.cloud.tencent.com/pypi/simple "soundcard>=0.4.6" faster-whisper`。
 >
-> 默认模型 `faster-whisper-small`（约 462 MB）可预先下载到 `models/faster-whisper-small/`（该目录已 gitignore，不随仓库分发），启动时代理会自动检测并直接加载离线模型，无需联网。若换用其他模型且 HuggingFace 下载缓慢，可设置 `HF_ENDPOINT=https://hf-mirror.com` 加速；有 NVIDIA 显卡可加 `--device cuda` 启用 GPU 推理。
+> 离线模型可预先下载到 `models/faster-whisper-base/` 等目录（该目录已 gitignore，不随仓库分发），启动时代理会自动检测并直接加载，无需联网。若换用其他模型且 HuggingFace 下载缓慢，可设置 `HF_ENDPOINT=https://hf-mirror.com` 加速；有 NVIDIA 显卡可加 `--device cuda` 启用 GPU 推理。
+>
+> **识别速度（3 秒音频，CPU int8 实测）**：`tiny` 约 0.35 秒、`base` 约 0.67 秒、`small` 约 2.04 秒。默认 `base` + 贪婪解码（`beam_size=1`、`temperature=0`）并裁掉尾部静音，兼顾速度与中文准确率。
 
 ### 0.2 启动本地回环代理
 
@@ -34,7 +36,9 @@ python tools/loopback_whisper.py
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--model` | 自动：优先 `models/faster-whisper-small`，否则 `small` | Whisper 模型：`tiny` / `base` / `small` / `medium` / `large-v3-turbo` 或本地模型目录。越大模型中文越准、首次下载越大（small 约 460 MB，large-v3-turbo 约 1.5 GB） |
+| `--model` | 自动：优先 `models/faster-whisper-base`（速度优先），其次 small / tiny | 也可填 `tiny` / `base` / `small` / `medium` / `large-v3-turbo` 或本地模型目录 |
+| `--beam-size` | `1` | 贪婪解码最快；填 `5` 可略提准确率但更慢 |
+| `--cpu-threads` | `4` | CPU 推理线程数，实测 12 线程反而因争用变慢 |
 | `--device` | `auto` | `cpu` / `cuda`；参考项目使用 large-v3-turbo F16 + CUDA，本脚本默认 int8 CPU 即可运行 |
 | `--compute-type` | `int8` | 量化精度，CPU 推荐 `int8`，GPU 可用 `float16` |
 | `--vocabulary` | 空 | 论文题目、专业术语，作为 Whisper 的 `initial_prompt` 提升专有名词识别 |
@@ -42,17 +46,17 @@ python tools/loopback_whisper.py
 | `--url` | `http://127.0.0.1:3000` | Web 服务地址 |
 | `--token` | 空 | 若服务端设置了 `DEFENSE_LOOPBACK_TOKEN`，此处填相同值 |
 
-代理启动后，Web 界面「实时听辨」中的状态会变为「本地 Whisper 代理：已连接 · small (cpu)」。
+代理启动后，Web 界面状态会变为「本地 Whisper 代理：已连接 · faster-whisper-base (cpu)」。
 
 ### 0.3 答辩时的完整操作
 
 1. 左侧上传答辩 PPT / 论文 PDF / Word 文档（相当于给模型一份「我的毕设做了什么」的资料库），点「查看解析」确认文字提取正常。
-2. 「模型设置」填好你自己的 API 地址、主模型 ID 与 API Key（见第 2 节），关闭演示模式，点「测试连接」。
+2. 「模型设置」填好你自己的 API 地址、主模型 ID 与 API Key（见第 2 节），点「测试连接」并保存；**填入 Key 后系统强制走真实 API**，右上角显示「真实 API · 模型名」。
 3. 「实时听辨」保持默认的「扬声器回路 + 本地 Whisper」，勾选「识别到问题后自动作答」，可按需勾选「朗读参考回答」。
 4. 答辩开始后，老师声音从扬声器播放，代理按 20 ms 帧 RMS 0.0035 / 500 ms 静音断句分段，本地 Whisper 转写为文字并过滤「嗯 / 好的 / 谢谢」等口头语与 2 分钟内的重复句。
-5. 问题文本连同最相关的材料片段发送给你的模型 API，回答流式显示在主区域——**照着屏幕念即可**。识别有误差时直接改转写框后点「用这段文字生成回答」。
+5. 问题文本连同最相关的材料片段发送给你的模型 API（实时场景限定约 350 字 / 800 tokens，实测首字约 0.5 秒、完整回答约 2 秒），回答以大字号显示在主区域——**照着屏幕念即可**。识别有误差时直接改转写框后点「用这段文字生成回答」。
 
-> 线下答辩或无法采集扬声器时，可把音频源切到「麦克风（线下）」，并使用浏览器实时识别或第 2.4 节的 API 转写；浏览器权限需允许麦克风访问。
+> 线下答辩或无法采集扬声器时，可把音频源切到「麦克风（线下备用）」，使用浏览器实时识别；浏览器权限需允许麦克风访问。
 
 ---
 
