@@ -217,6 +217,7 @@ button { cursor: pointer; }
 }
 .loopback-guide p { margin: 6px 0 0; font-size: 11px; line-height: 1.55; }
 .loopback-guide p code { display: inline; padding: 1px 4px; background: var(--surface-soft); color: var(--text); }
+.cmd-tip strong { color: var(--accent); }
 .room-badge {
   font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 20px;
   background: rgba(59,91,219,.1); color: var(--accent); margin-right: auto;

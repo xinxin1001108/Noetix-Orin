@@ -26,13 +26,22 @@ pip install "soundcard>=0.4.6" faster-whisper
 
 ### 0.2 启动本地回环代理
 
-先启动 Web 服务（`npm start`），再另开一个终端运行：
+先启动 Web 服务（`npm start`）。**Windows 推荐双击项目根目录的 `start-loopback.bat`**：它会自动跳过 Microsoft Store 的 `python` 别名、找到真正可用的 Python（含 WorkBuddy 内置 Python）、检查并自动安装 `soundcard` / `faster-whisper`、切到项目根目录，然后启动代理。保持黑窗口开着即可，出现 `[监听中]` 表示就绪。
 
-```bash
-python tools/loopback_whisper.py
+想指定线上地址或房间码，可在项目根目录建 `proxy.conf`（不提交到仓库）：
+
+```
+url=https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC
+room=abc123
 ```
 
-可选参数：
+也可双击改为命令行传参 `start-loopback.bat "https://.../?sharecode=..." abc123`。手动方式（非 Windows / 高级用户）需在**项目根目录**另开终端运行：
+
+```bash
+python -u tools/loopback_whisper.py
+```
+
+可选参数（bat 脚本的第 3 个及之后的参数会原样透传，例如 `--beam-size 5`）：
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
@@ -248,7 +257,10 @@ ollama serve
 | `模型只返回思考过程` / 回答区长时间空白 | 推理型模型（如 `deepseek-v4-pro`）先写长篇思考；系统自动加 `thinking:{type:'disabled'}` 关闭思考链，模型 ID 与提示词不变，首字约 0.7 秒。服务端不支持该参数时会自动去掉参数重试 |
 | `浏览器语音识别出错：network` | 在线语音识别依赖外部服务、国内常不可用；切回主用的「扬声器回路 + 本地 Whisper」并启动回环代理 |
 | 模糊发音 / 专业词被识别成同音错字，导致答非所问 | 见 0.4 节：确认代理日志出现「术语表」且健康检查里 `preciseModel` 非空；低置信度会自动复核并在回答时做语义消歧，可点「AI 校正转写」手动兜底 |
-| 线上页面显示「本地 Whisper 代理：未启动」 | 云端无声卡；在本机按页面生成的命令启动代理（`--url` 必须带 `sharecode`，`--room` 要与页面一致） |
+| 线上页面显示「本地 Whisper 代理：未启动」 | 云端无声卡；在本机按页面生成的命令启动代理（`--url` 必须带 `sharecode`，`--room` 要与页面一致）；Windows 可直接双击项目根目录的 `start-loopback.bat` |
+| `Python was not found: run without arguments to install from the Microsoft Store` | CMD 的 `python` 命中商店占位别名。改用 `start-loopback.bat`（自动探测 Python 真实路径、检查依赖、`cd` 到项目根目录），或安装 Python 时勾选「Add python.exe to PATH」 |
+| `can't open file 'tools/loopback_whisper.py': No such file or directory` | 当前目录不是项目根目录；先 `cd /d` 到项目目录，或直接用 `start-loopback.bat` |
+| 两个代理窗口同时采集、回答重复触发 | 同一台机器只保留一个代理进程，切换目标前先关掉旧窗口 |
 | 线上代理推送返回 403「链接不完整」 | `--url` 少了 `sharecode`；从页面点「复制启动命令」重新获取，代理会把该凭据附加到每个 API 请求 |
 | 多人同时打开互相看到对方的提问 | 使用不同 `?room=` 房间码；右上角「分享链接」会自动带上当前房间码 |
 | `模型服务返回 401 / 403` | API Key 无效、过期或余额不足；到服务商控制台核对 |

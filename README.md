@@ -72,6 +72,23 @@ python tools/loopback_whisper.py
 
 > **速度档位**：默认 `base`（3 秒音频约 0.67 秒）；追求更快用 `--model tiny`（约 0.35 秒），追求中文准确率用 `--model small`（约 2 秒）。模糊发音会自动触发 `small` 复核，无需手动切模型。其余模型国内下载慢可设 `HF_ENDPOINT=https://hf-mirror.com`；GPU 机器可加 `--device cuda`。线下答辩无系统播放声音时，可切到「麦克风（线下备用）」。
 
+### Windows 一键启动（推荐，解决「Python was not found」）
+
+很多 Windows 电脑在 CMD 里敲 `python` 会跳到 Microsoft Store 的占位快捷方式，报 `Python was not found`；另外在 `C:\Users\...` 下运行也会找不到 `tools\loopback_whisper.py`。项目自带的 `start-loopback.bat` 会自动处理这三件事：**找到真正可用的 Python → 检查/安装依赖 → 切到项目根目录**。
+
+1. 打开项目根目录，**双击 `start-loopback.bat`**，保持出现的黑窗口不要关。
+2. 首次会显示 `[1/3] Python`、`[2/3] Dependencies`、`[3/3] URL / ROOM`，最后出现 `[监听中]` 即成功；回到网页应显示「本地 Whisper 代理：已连接」。
+3. 要让代理指向线上或指定房间，在项目根目录建一个 `proxy.conf`（已被 `.gitignore` 排除）：
+
+```
+url=https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC
+room=abc123
+```
+
+也可用命令行参数覆盖：`start-loopback.bat "https://.../?sharecode=..." abc123`。非 Windows 或喜欢手动时，在**项目根目录**打开终端运行 `python -u tools/loopback_whisper.py --url "..." --room abc123`。
+
+> 注意：同一台机器只跑**一个**代理进程，否则两路采集会重复触发回答；切换目标前先关掉旧窗口。
+
 ---
 
 ## 上线与多人使用
@@ -104,13 +121,13 @@ python tools/loopback_whisper.py
 
 即：**页面人人可打开，听辨代理只在答辩者本机跑一次**。音频始终不出本机，推给线上服务的只有转写后的文字。
 
-线上页面的「本地 Whisper 代理」区域会按当前访问地址**自动生成启动命令**，直接复制运行即可，形如：
+线上页面的「本地 Whisper 代理」区域会按当前访问地址**自动生成启动命令**，形如：
 
-```bash
-python tools/loopback_whisper.py --url "https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC" --room abc123
+```bat
+start-loopback.bat --url "https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC" --room abc123
 ```
 
-（前提：本机已 clone 本项目并装好 `soundcard` / `faster-whisper` 与本地模型；命令里的 `sharecode` 会被自动附加到代理的每一个 API 请求，否则会被网关拒绝。）
+在项目根目录打开 CMD 粘贴，或直接双击 `start-loopback.bat`（详细见上文「Windows 一键启动」）。非 Windows 用页面提示的 `python tools/loopback_whisper.py ...` 版本。命令里的 `sharecode` 会被自动附加到代理的每一个 API 请求，否则会被网关拒绝；前提是本机的 `soundcard` / `faster-whisper` 与本地模型已就绪（一键脚本会自动安装依赖）。
 
 ### 房间码：多人互不串台
 
@@ -160,6 +177,7 @@ npm test
 - **模型只返回思考过程、没有正文**：系统已自动以低延迟模式重试；若仍失败，说明该服务端不支持关闭思考链，可换用同一服务商的非推理模型或联系服务商。
 - **浏览器语音识别出错：network**：浏览器在线语音识别依赖外部服务，国内网络常不可用。主用方案是「扬声器回路 + 本地 Whisper」，麦克风只是线下备用。
 - **模糊发音 / 专业术语识别不准**：见下方「识别准确率」；正常发音仍是一次 `base` 推理（0.67 秒），只有低置信度才额外做一次 `small` 复核（约 +2 秒），不会日常拖慢。
+- **`Python was not found: run without arguments to install...` / `can't open file 'tools/loopback_whisper.py'`**：CMD 里的 `python` 命中了 Microsoft Store 别名，且当前目录不是项目根目录。双击项目根目录的 `start-loopback.bat` 即可（见「Windows 一键启动」），不要直接粘贴旧的 `python tools/...` 命令。
 
 ## 识别准确率（模糊发音三层纠错）
 

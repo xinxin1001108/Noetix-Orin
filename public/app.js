@@ -134,11 +134,19 @@ function refreshAccessUI() {
   const base = PUBLIC_URL || location.origin;
   let origin = base;
   if (shareCode) origin = `${base}?sharecode=${encodeURIComponent(shareCode)}`;
-  let cmd = 'python tools/loopback_whisper.py';
-  if (!LOCAL_HOST || PUBLIC_URL) cmd += ` --url "${origin}"`;
-  if (ROOM) cmd += ` --room ${ROOM}`;
-  if (ACCESS_TOKEN) cmd += ` --token ${ACCESS_TOKEN}`;
+  // Windows 一键脚本优先（自动探测 Python / 装依赖 / cd 到项目根目录），python 命令作为备用
+  let cmd = 'start-loopback.bat';
+  let pyCmd = 'python tools/loopback_whisper.py';
+  const args = [];
+  if (!LOCAL_HOST || PUBLIC_URL) args.push(`--url "${origin}"`);
+  if (ROOM) args.push(`--room ${ROOM}`);
+  if (ACCESS_TOKEN) args.push(`--token ${ACCESS_TOKEN}`);
+  if (args.length) {
+    cmd += ` ${args.join(' ')}`;
+    pyCmd += ` ${args.join(' ')}`;
+  }
   $('loopbackCmd').textContent = cmd;
+  if ($('loopbackCmdPython')) $('loopbackCmdPython').textContent = pyCmd;
 
   const badge = $('roomBadge');
   const hint = $('roomHint');
@@ -760,7 +768,7 @@ function bindEvents() {
   $('copyLoopbackCmdBtn').addEventListener('click', async () => {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText($('loopbackCmd').textContent);
-      toast('启动命令已复制，在终端粘贴运行即可');
+      toast('启动命令已复制，在项目根目录打开 CMD 粘贴运行；Windows 也可直接双击 start-loopback.bat');
     } else toast('请手动复制上方命令', true);
   });
   $('retryTranscriptBtn').addEventListener('click', () => {
