@@ -87,7 +87,7 @@ app.get('/api/health', (req, res) => {
       model: settings.asrModel || 'whisper-1',
       hasKey: Boolean((settings.asrApiKey || settings.apiKey || '').trim()),
     },
-    loopback: publicAgentState(),
+    loopback: publicAgentState(roomOf(req)),
     access: {
       publicUrl: PUBLIC_URL,
       protected: Boolean(ACCESS_TOKEN),
