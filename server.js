@@ -4,20 +4,35 @@ const express = require('express');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const { parseDocument, ALLOWED_EXTENSIONS } = require('./lib/parsers');
 const store = require('./lib/store');
 const { selectContext } = require('./lib/retrieval');
-const { streamAnswer, testConnection, MODE_META } = require('./lib/llm');
+const { streamAnswer, streamChat, testConnection, MODE_META } = require('./lib/llm');
+const { buildVocabulary } = require('./lib/vocabulary');
 const { transcribeAudio } = require('./lib/asr');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
+const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
+// 可选访问口令：设置后，公网上的所有 /api 请求都要带上它（页面本身仍可直接打开）
+const ACCESS_TOKEN = process.env.DEFENSE_ACCESS_TOKEN || '';
+const LOOPBACK_TOKEN = process.env.DEFENSE_LOOPBACK_TOKEN || '';
 const MAX_FILE_SIZE = 40 * 1024 * 1024; // 40 MB / 文件
 
 store.ensureDirs();
 
 app.use(express.json({ limit: '4mb' }));
+
+// 公网多人使用时防止陌生人随意改设置 / 推送转写。EventSource 不能自定义 header，故同时支持 ?token=
+app.use('/api', (req, res, next) => {
+  if (!ACCESS_TOKEN || req.path === '/health') return next();
+  const provided = String(req.headers['x-access-token'] || req.headers['x-loopback-token'] || req.query.token || '').trim();
+  if (provided === ACCESS_TOKEN || (LOOPBACK_TOKEN && provided === LOOPBACK_TOKEN)) return next();
+  return res.status(401).json({ error: '需要访问口令：请在页面提示中输入，或在启动代理时加 --token。' });
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 const upload = multer({
@@ -29,21 +44,31 @@ const audioUpload = multer({
   limits: { fileSize: 25 * 1024 * 1024 },
 });
 
-const listeningClients = new Set();
-const loopbackAgent = { online: false, model: '', backend: '', lastSeen: 0 };
-function publicAgentState() {
-  const online = loopbackAgent.online && Date.now() - loopbackAgent.lastSeen < 15000;
-  return { online, model: loopbackAgent.model || '', backend: loopbackAgent.backend || '' };
+// 房间隔离：线上多人同时打开时，只把本机回环代理的转写给同一房间的浏览器
+const listeningClients = new Map(); // res -> room
+const agentByRoom = new Map(); // room -> { online, model, backend, preciseModel, lastSeen }
+
+function roomOf(req) {
+  return String(req.headers['x-room'] || req.query.room || req.body?.room || '').trim().slice(0, 40);
+}
+
+function publicAgentState(room = '') {
+  const a = agentByRoom.get(room);
+  const online = Boolean(a?.online) && Date.now() - a.lastSeen < 15000;
+  return { online, model: a?.model || '', backend: a?.backend || '', preciseModel: a?.preciseModel || '' };
 }
 
 function sse(res, event, data) {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-function broadcastListening(event, data) {
-  for (const res of listeningClients) {
-    try { sse(res, event, data); } catch (_) { listeningClients.delete(res); }
+function broadcastListening(event, data, room = '') {
+  let count = 0;
+  for (const [res, clientRoom] of listeningClients) {
+    if (clientRoom !== room) continue;
+    try { sse(res, event, data); count += 1; } catch (_) { listeningClients.delete(res); }
   }
+  return count;
 }
 
 app.get('/api/health', (req, res) => {
@@ -63,7 +88,55 @@ app.get('/api/health', (req, res) => {
       hasKey: Boolean((settings.asrApiKey || settings.apiKey || '').trim()),
     },
     loopback: publicAgentState(),
+    access: {
+      publicUrl: PUBLIC_URL,
+      protected: Boolean(ACCESS_TOKEN),
+      rooms: agentByRoom.size + listeningClients.size,
+      host: HOST,
+      port: PORT,
+    },
   });
+});
+
+/** 供本机 Whisper 回环代理拉取：从已上传材料里抽出的专有词表（Whisper initial_prompt）。 */
+app.get('/api/listening/vocabulary', (req, res) => {
+  const docs = store.listDocuments().map((d) => ({
+    name: d.name,
+    fullText: store.loadParsed(d.id)?.fullText || '',
+  }));
+  res.json(buildVocabulary(docs));
+});
+
+/**
+ * 语音转写语义纠错：把「模糊发音的转写」+ 候选 + 材料术语表交给模型，
+ * 只输出纠正后的问题文本，不回答、不解释。供前端「AI 校正转写」按钮使用。
+ */
+app.post('/api/listening/correct', async (req, res) => {
+  const { text = '', candidates = [], terms = [] } = req.body || {};
+  const original = String(text).trim().slice(0, 1000);
+  if (!original) return res.status(400).json({ error: '没有需要校正的转写文本。' });
+  const settings = store.getSettings();
+  if (store.isDemoMode(settings)) return res.json({ ok: true, corrected: original, skipped: true });
+  const hints = [
+    ...terms.slice(0, 60).map(String),
+    ...candidates.slice(0, 3).map(String),
+  ].filter(Boolean);
+  const prompt = `下面是本科毕业设计答辩现场，语音识别得到的评委提问，可能因口音、模糊发音或专业术语存在同音错字。\n` +
+    `请结合答辩语境与术语表，还原老师最可能真正问的问题，只输出纠正后的一句话问题本身，不要回答、不要解释、不要加引号或前缀；无法判断的字词保持原样。\n\n` +
+    `【术语表 / 候选转写】${hints.join('、') || '（无）'}\n\n【原始转写】${original}`;
+  try {
+    let corrected = '';
+    await streamChat({
+      settings: { ...settings, temperature: 0, maxTokens: Math.min(Number(settings.maxTokens) || 1600, 200), useMaxCompletionTokens: false },
+      messages: [{ role: 'user', content: prompt }],
+      onDelta: (d) => { corrected += d; },
+      retries: 1,
+    });
+    const clean = corrected.trim().replace(/^["'「」【】]+|["'「」】]+$/g, '').slice(0, 1000);
+    res.json({ ok: true, corrected: clean || original, original });
+  } catch (err) {
+    res.status(400).json({ error: `AI 校正失败：${err.message}` });
+  }
 });
 
 app.get('/api/meta', (req, res) => {
@@ -114,13 +187,15 @@ app.post('/api/audio/transcribe', audioUpload.single('file'), async (req, res) =
 });
 
 app.get('/api/listening/events', (req, res) => {
+  const room = roomOf(req);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
-  listeningClients.add(res);
-  sse(res, 'ready', { clients: listeningClients.size, loopback: publicAgentState() });
-  sse(res, 'agent', publicAgentState());
+  listeningClients.set(res, room);
+  const roomClients = [...listeningClients.values()].filter((r) => r === room).length;
+  sse(res, 'ready', { clients: roomClients, loopback: publicAgentState(room) });
+  sse(res, 'agent', publicAgentState(room));
   const heartbeat = setInterval(() => {
     try { res.write(': keepalive\n\n'); } catch (_) { /* ignore */ }
   }, 20000);
@@ -131,8 +206,7 @@ app.get('/api/listening/events', (req, res) => {
 });
 
 app.post('/api/listening/push', (req, res) => {
-  const loopbackToken = process.env.DEFENSE_LOOPBACK_TOKEN;
-  if (loopbackToken && String(req.headers['x-loopback-token'] || '') !== loopbackToken) {
+  if (LOOPBACK_TOKEN && String(req.headers['x-loopback-token'] || '') !== LOOPBACK_TOKEN) {
     return res.status(401).json({ error: '回环代理令牌不匹配。' });
   }
   const { text = '', source = 'loopback', autoAnswer = true } = req.body || {};
@@ -140,28 +214,39 @@ app.post('/api/listening/push', (req, res) => {
   if (!clean || clean.length > 5000) {
     return res.status(400).json({ error: '转写文本为空或超过 5000 字。' });
   }
-  broadcastListening('transcript', {
+  const room = roomOf(req);
+  const { confidence = 'high', candidates = [], terms = [], avgLogprob, preciseUsed = false } = req.body || {};
+  const clients = broadcastListening('transcript', {
     text: clean,
     source,
     autoAnswer: Boolean(autoAnswer),
+    confidence: confidence === 'low' ? 'low' : 'high',
+    candidates: Array.isArray(candidates) ? candidates.slice(0, 3).map(String) : [],
+    terms: Array.isArray(terms) ? terms.slice(0, 60).map(String) : [],
+    avgLogprob: Number(avgLogprob) || 0,
+    preciseUsed: Boolean(preciseUsed),
     at: new Date().toISOString(),
-  });
-  res.json({ ok: true, clients: listeningClients.size });
+  }, room);
+  res.json({ ok: true, clients, room });
 });
 
 app.post('/api/listening/agent', (req, res) => {
-  const loopbackToken = process.env.DEFENSE_LOOPBACK_TOKEN;
-  if (loopbackToken && String(req.headers['x-loopback-token'] || '') !== loopbackToken) {
+  if (LOOPBACK_TOKEN && String(req.headers['x-loopback-token'] || '') !== LOOPBACK_TOKEN) {
     return res.status(401).json({ error: '回环代理令牌不匹配。' });
   }
-  const { status = 'running', model = '', backend = '' } = req.body || {};
-  loopbackAgent.online = status === 'running';
-  loopbackAgent.model = String(model).slice(0, 120);
-  loopbackAgent.backend = String(backend).slice(0, 40);
-  if (loopbackAgent.online) loopbackAgent.lastSeen = Date.now();
-  const state = publicAgentState();
-  broadcastListening('agent', state);
-  res.json({ ok: true, ...state });
+  const { status = 'running', model = '', backend = '', preciseModel = '' } = req.body || {};
+  const room = roomOf(req);
+  const state = {
+    online: status === 'running',
+    model: String(model).slice(0, 120),
+    backend: String(backend).slice(0, 40),
+    preciseModel: String(preciseModel).slice(0, 120),
+    lastSeen: Date.now(),
+  };
+  agentByRoom.set(room, state);
+  const publicState = publicAgentState(room);
+  broadcastListening('agent', publicState, room);
+  res.json({ ok: true, ...publicState });
 });
 
 app.get('/api/documents', (req, res) => res.json(store.listDocuments()));
@@ -213,7 +298,7 @@ app.delete('/api/documents/:id', (req, res) => {
 });
 
 app.post('/api/chat', async (req, res) => {
-  const { mode = 'qa', question = '', documentIds = [], minutes = 5, live = false } = req.body || {};
+  const { mode = 'qa', question = '', documentIds = [], minutes = 5, live = false, asr = null } = req.body || {};
   if (!MODE_META[mode]) return res.status(400).json({ error: `不支持的模式：${mode}` });
 
   const settings = store.getSettings();
@@ -258,6 +343,7 @@ app.post('/api/chat', async (req, res) => {
       context,
       question,
       minutes,
+      asr,
       settings: chatSettings,
       signal: controller.signal,
       onDelta: (delta) => {
@@ -316,6 +402,11 @@ app.use((err, req, res, next) => {
 if (require.main === module) {
   app.listen(PORT, HOST, () => {
     console.log(`毕设答辩助手已启动：http://localhost:${PORT}`);
+    const lan = Object.values(os.networkInterfaces()).flat()
+      .find((i) => i && i.family === 'IPv4' && !i.internal);
+    if (lan) console.log(`同一局域网可访问：http://${lan.address}:${PORT}`);
+    if (PUBLIC_URL) console.log(`公网分享地址：${PUBLIC_URL}`);
+    if (ACCESS_TOKEN) console.log('已启用访问口令保护（DEFENSE_ACCESS_TOKEN）');
     console.log(`数据目录：${store.DATA_DIR}`);
   });
 }

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Noetix-Orin（Qianshuo·Wang）· 毕设答辩助手</title>
   <link rel="stylesheet" href="/styles.css" />
+  <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
 </head>
 <body>
   <header class="topbar">
@@ -19,6 +20,7 @@
     </div>
     <div class="topbar-right">
       <span class="status-pill" id="statusPill"><span class="dot"></span><span id="statusText">初始化中…</span></span>
+      <button class="btn btn-ghost" id="shareLinkBtn">分享链接</button>
       <button class="btn btn-ghost" id="switchApiBtn" hidden>切换到真实 API</button>
       <button class="btn btn-primary" id="openSettingsBtn">模型设置</button>
     </div>
@@ -82,14 +84,18 @@
         <div class="loopback-guide" id="loopbackGuide">
           <div class="loopback-head">
             <span class="loopback-state" id="loopbackState">本地 Whisper 代理：未启动</span>
+            <span class="room-badge" id="roomBadge" hidden></span>
             <button class="btn btn-ghost btn-sm" id="copyLoopbackCmdBtn">复制启动命令</button>
           </div>
           <code id="loopbackCmd">python tools/loopback_whisper.py</code>
+          <div class="room-hint" id="roomHint" hidden></div>
         </div>
         <input type="file" id="audioFileInput" accept="audio/*" hidden />
         <div class="transcript-box">
           <div class="transcript-head">
             <span class="field-label">老师提问 / 转写文本 <span class="muted">（识别有误可直接修改）</span></span>
+            <span class="asr-quality" id="asrQuality" hidden></span>
+            <button class="btn btn-ghost btn-sm" id="correctTranscriptBtn">AI 校正转写</button>
             <button class="btn btn-ghost btn-sm" id="retryTranscriptBtn">用这段文字生成回答</button>
           </div>
           <textarea id="transcriptInput" rows="2" placeholder="老师说话的内容会实时显示在这里…"></textarea>

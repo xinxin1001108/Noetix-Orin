@@ -8,6 +8,21 @@
 
 const $ = (id) => document.getElementById(id);
 
+const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname);
+const urlRoom = new URLSearchParams(location.search).get('room');
+function resolveRoom() {
+  if (LOCAL_HOST && !urlRoom) return ''; // 本机保持默认房间，兼容不带参数的旧代理
+  const saved = localStorage.getItem('defense.room');
+  const room = (urlRoom || saved || Math.random().toString(36).slice(2, 8))
+    .replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+  localStorage.setItem('defense.room', room);
+  return room;
+}
+const ROOM = resolveRoom();
+let ACCESS_TOKEN = localStorage.getItem('defense.accessToken') || '';
+let PUBLIC_URL = '';
+let authPrompted = false;
+
 const state = {
   docs: [],
   selected: new Set(),
@@ -22,6 +37,7 @@ const state = {
   listening: false,
   paused: false,
   listener: null,
+  lastAsr: null,
 };
 
 function toast(message, isError = false) {
@@ -73,8 +89,25 @@ function formatSize(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+function authHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (ACCESS_TOKEN) headers['x-access-token'] = ACCESS_TOKEN;
+  if (ROOM) headers['x-room'] = ROOM;
+  return headers;
+}
+
 async function api(url, options = {}) {
-  const res = await fetch(url, options);
+  const res = await fetch(url, { ...options, headers: authHeaders(options.headers) });
+  if (res.status === 401 && !authPrompted) {
+    authPrompted = true;
+    const input = window.prompt('该站点启用了访问口令，请输入后继续（由部署者提供）：');
+    if (input && input.trim()) {
+      ACCESS_TOKEN = input.trim();
+      localStorage.setItem('defense.accessToken', ACCESS_TOKEN);
+    }
+    authPrompted = false;
+    if (input && input.trim()) return api(url, options);
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `请求失败（${res.status}）`);
   return data;
@@ -85,10 +118,48 @@ async function init() {
   bindEvents();
   initListening();
   await Promise.all([loadSettings(), loadDocs(), loadHealth()]);
+  refreshAccessUI();
 }
 
 async function loadHealth() {
-  updateStatus(await api('/api/health'));
+  const h = await api('/api/health');
+  PUBLIC_URL = h.access?.publicUrl || '';
+  updateStatus(h);
+}
+
+/** 房间码、分享链接与「本地回环代理」启动命令：按当前访问地址自动生成。 */
+function refreshAccessUI() {
+  // 线上分享链接的 sharecode 是访问凭据：必须原样带给本机回环代理，否则推送会被网关拒绝
+  const shareCode = new URLSearchParams(location.search).get('sharecode');
+  const base = PUBLIC_URL || location.origin;
+  let origin = base;
+  if (shareCode) origin = `${base}?sharecode=${encodeURIComponent(shareCode)}`;
+  let cmd = 'python tools/loopback_whisper.py';
+  if (!LOCAL_HOST || PUBLIC_URL) cmd += ` --url "${origin}"`;
+  if (ROOM) cmd += ` --room ${ROOM}`;
+  if (ACCESS_TOKEN) cmd += ` --token ${ACCESS_TOKEN}`;
+  $('loopbackCmd').textContent = cmd;
+
+  const badge = $('roomBadge');
+  const hint = $('roomHint');
+  if (ROOM) {
+    badge.hidden = false;
+    badge.textContent = `房间 ${ROOM}`;
+    hint.hidden = false;
+    hint.textContent = `线上多人可用：把这个房间的链接发给同学/评委，各自使用自己的房间码；本机代理命令已带上 --room ${ROOM}，转写只会推给同房间的页面，互不串台。`;
+  } else if (LOCAL_HOST) {
+    badge.hidden = false;
+    badge.textContent = '本机 / 局域网';
+    hint.hidden = false;
+    hint.textContent = '服务已监听 0.0.0.0：同一局域网可用 http://<你的内网IP>:3000 打开；要让外网所有人访问，请按 README 的「上线与多人使用」发布并复制分享链接。';
+  }
+}
+
+function currentShareUrl() {
+  const u = new URL(location.href); // 保留 sharecode 等访问凭据
+  if (ROOM) u.searchParams.set('room', ROOM);
+  else u.searchParams.delete('room');
+  return u.toString();
 }
 
 function updateStatus(h) {
@@ -248,8 +319,8 @@ async function generate(question) {
   try {
     const res = await fetch('/api/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: 'qa', question: q, documentIds: Array.from(state.selected), live: true }),
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ mode: 'qa', question: q, documentIds: Array.from(state.selected), live: true, asr: state.lastAsr }),
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -431,9 +502,22 @@ function renderTranscriptHistory() {
   ).join('');
 }
 
-function onTranscript(text, source) {
+function onTranscript(text, source, meta = null) {
   if (state.paused) return;
   const label = { browser: '浏览器识别', api: 'API 转写', file: '音频文件', loopback: '回环代理', 'loopback-whisper': '本地 Whisper' }[source] || '转写';
+  const low = meta?.confidence === 'low';
+  state.lastAsr = low ? {
+    confidence: 'low',
+    candidates: (meta.candidates || []).slice(0, 3),
+    terms: (meta.terms || []).slice(0, 60),
+  } : null;
+  const quality = $('asrQuality');
+  quality.hidden = !low;
+  if (low) {
+    quality.className = 'asr-quality low';
+    quality.textContent = meta?.preciseUsed ? '识别不确定 · 已高精度复核' : '识别不确定';
+    quality.title = '模糊发音已触发高精度复核，回答生成时也会让模型结合术语表消歧；可点「AI 校正转写」核对';
+  }
   setListenStatus(`${label}：${text.slice(0, 32)}${text.length > 32 ? '…' : ''}`);
   $('transcriptInput').value = text;
   state.transcriptHistory.unshift({ text, source, at: new Date().toISOString() });
@@ -443,11 +527,51 @@ function onTranscript(text, source) {
   else toast('已识别到老师提问，可点「用这段文字生成回答」');
 }
 
+async function correctTranscript() {
+  const text = $('transcriptInput').value.trim();
+  if (!text) return toast('暂无转写文本', true);
+  const btn = $('correctTranscriptBtn');
+  btn.disabled = true;
+  btn.textContent = '校正中…';
+  try {
+    const r = await api('/api/listening/correct', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        candidates: state.lastAsr?.candidates || [],
+        terms: state.lastAsr?.terms || [],
+      }),
+    });
+    const corrected = r.corrected || text;
+    $('transcriptInput').value = corrected;
+    state.lastAsr = null;
+    $('asrQuality').hidden = true;
+    toast('已结合答辩术语表校正转写');
+    if ($('autoAnswerToggle').checked) generate(corrected);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'AI 校正转写';
+  }
+}
+
+async function copyShareLink() {
+  const link = currentShareUrl();
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(link);
+    toast(`分享链接已复制：${link}`);
+  } else toast(link);
+}
+
 function initListening() {
   state.listener = new window.DefenseListening({
     onStatus: (text) => setListenStatus(text, 'live'),
     onLevel: renderLevel,
     onTranscript,
+    room: ROOM,
+    accessToken: ACCESS_TOKEN,
     onError: (err) => {
       const msg = friendlyListenError(err?.message);
       setListenStatus(msg, 'error');
@@ -644,6 +768,8 @@ function bindEvents() {
     if (!text) return toast('暂无转写文本', true);
     generate(text);
   });
+  $('correctTranscriptBtn').addEventListener('click', correctTranscript);
+  $('shareLinkBtn').addEventListener('click', copyShareLink);
   $('transcriptHistory').addEventListener('click', (e) => {
     const chip = e.target.closest('.transcript-chip');
     if (!chip) return;

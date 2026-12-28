@@ -217,6 +217,18 @@ button { cursor: pointer; }
 }
 .loopback-guide p { margin: 6px 0 0; font-size: 11px; line-height: 1.55; }
 .loopback-guide p code { display: inline; padding: 1px 4px; background: var(--surface-soft); color: var(--text); }
+.room-badge {
+  font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 20px;
+  background: rgba(59,91,219,.1); color: var(--accent); margin-right: auto;
+}
+.room-badge[hidden] { display: none; }
+.room-hint { margin-top: 6px; font-size: 11px; line-height: 1.55; color: var(--text-muted); }
+.room-hint[hidden] { display: none; }
+.asr-quality {
+  font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 20px;
+  margin-right: auto; background: rgba(217,150,30,.13); color: var(--warning);
+}
+.asr-quality[hidden] { display: none; }
 .asr-section { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; background: var(--surface-soft); margin: 12px 0 16px; }
 .asr-section h3 { font-size: 13px; margin-bottom: 4px; }
 .asr-section p { margin-bottom: 10px; line-height: 1.55; }

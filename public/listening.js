@@ -145,6 +145,8 @@
       this.onLevel = callbacks.onLevel || (() => {});
       this.onTranscript = callbacks.onTranscript || (() => {});
       this.onError = callbacks.onError || (() => {});
+      this.room = callbacks.room || '';
+      this.accessToken = callbacks.accessToken || '';
       this.running = false;
       this.active = false; // 是否处于「已开始监听」状态（回环代理同样受控）
       this.paused = false; // 暂停听辨：采集链路保持，但不产生转写与作答
@@ -342,7 +344,7 @@
       return data.text;
     }
 
-    submitText(text, source) {
+    submitText(text, source, meta = null) {
       if (!this.active || this.paused) return;
       const clean = String(text || '').trim().replace(/\s+/g, ' ');
       if (clean.length < 2 || FILLER_RE.test(clean)) return;
@@ -352,17 +354,21 @@
       for (const [k, t] of this.recent) if (now - t > DEDUP_WINDOW_MS) this.recent.delete(k);
       if (this.recent.has(key)) return;
       this.recent.set(key, now);
-      this.onTranscript(clean, source, true);
+      this.onTranscript(clean, source, meta);
     }
 
     connectLoopback(onAgent = () => {}) {
       if (this.loopbackEs) return;
-      const es = new EventSource('/api/listening/events');
+      const params = new URLSearchParams();
+      if (this.room) params.set('room', this.room);
+      if (this.accessToken) params.set('token', this.accessToken);
+      const query = params.toString();
+      const es = new EventSource(`/api/listening/events${query ? `?${query}` : ''}`);
       this.loopbackEs = es;
       es.addEventListener('transcript', (e) => {
         let payload;
         try { payload = JSON.parse(e.data); } catch (_) { return; }
-        this.submitText(payload.text, payload.source || 'loopback');
+        this.submitText(payload.text, payload.source || 'loopback', payload);
       });
       const handleAgent = (e) => {
         let payload;

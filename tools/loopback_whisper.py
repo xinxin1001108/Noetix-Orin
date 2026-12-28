@@ -9,11 +9,18 @@ Noetix-Orin · Windows 扬声器回路录音 + 本地 Whisper 转写代理
   → 本地 Whisper 离线中文转写（faster-whisper，音频不出本机）
   → 文本推送给 Web 服务 /api/listening/push，由用户配置的大模型 API 流式作答
 
+针对「模糊发音识别不准」的三层纠错：
+  1) 自动从服务端已上传的答辩材料抽取术语表，作为 Whisper 的 initial_prompt（零延迟）；
+  2) 读取每段的 avg_logprob / no_speech_prob 判断置信度，低置信度才用高精度模型 + beam search 复核；
+  3) 原始转写、复核候选与术语表一并送给大模型做语义消歧，再生成回答。
+正常清晰发音仍是「base + 贪婪解码」单次推理，不会变慢。
+
 依赖安装：
   pip install soundcard faster-whisper
 
 运行：
-  python tools/loopback_whisper.py --model small
+  python tools/loopback_whisper.py
+  python tools/loopback_whisper.py --url https://你的线上域名 --room abc123
 """
 
 import argparse
@@ -28,6 +35,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 try:
     import numpy as np
@@ -70,6 +78,10 @@ SETTLE_MS = 700
 DEDUP_WINDOW_MS = 2 * 60 * 1000
 FILLER_WORD = r"(?:好的?|谢谢|嗯+|啊+|哦+|ok|thanks|yes|no|可以|明白了|知道了|了解|收到)"
 FILLER_RE = re.compile(rf"^(?:{FILLER_WORD}|[。！!~～,.，\s])+$", re.I)
+# 低置信度判定：平均 logprob 越低 / no_speech_prob 越高，越可能是模糊发音或噪声
+LOW_LOGPROB = -0.75
+HIGH_NOSPEECH = 0.60
+VOCAB_REFRESH_SEC = 60
 
 
 def normalize(text):
@@ -163,15 +175,47 @@ class LoopbackWhisperAgent:
         self.beam_size = args.beam_size
         self.cpu_threads = args.cpu_threads
         self.vocabulary = args.vocabulary or ""
+        self.terms = []
+        self.room = (args.room or "").strip()
+        self.precise_name = args.precise_model
+        self.low_logprob = args.confidence_threshold
+        self.precise_model = None
         self.model = None
         self.backend = ""
+        self.last_vocab_refresh = 0.0
+
+    def _url(self, path):
+        """把 --url 上的查询参数（如线上分享链接的 sharecode）附加到每个 API 请求。"""
+        base = urlsplit(self.url)
+        p = urlsplit(path)
+        query = dict(parse_qsl(p.query))
+        query.update(dict(parse_qsl(base.query)))
+        return urlunsplit((base.scheme, base.netloc, p.path, urlencode(query), ''))
+
+    def _get(self, path):
+        headers = {"User-Agent": "Noetix-Orin-Loopback"}
+        if self.token:
+            headers["x-loopback-token"] = self.token
+            headers["x-access-token"] = self.token
+        if self.room:
+            headers["x-room"] = self.room
+        req = urllib.request.Request(self._url(path), headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf8", "replace"))
+        except Exception as e:
+            print(f"[提示] 拉取 {path} 失败：{e}")
+            return {}
 
     def _post(self, path, payload):
         data = json.dumps(payload, ensure_ascii=False).encode("utf8")
         headers = {"Content-Type": "application/json", "User-Agent": "Noetix-Orin-Loopback"}
         if self.token:
             headers["x-loopback-token"] = self.token
-        req = urllib.request.Request(self.url + path, data=data, headers=headers, method="POST")
+            headers["x-access-token"] = self.token
+        if self.room:
+            headers["x-room"] = self.room
+        req = urllib.request.Request(self._url(path), data=data, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return resp.status
@@ -187,7 +231,26 @@ class LoopbackWhisperAgent:
             "model": self.model_name,
             "backend": self.backend,
             "source": "loopback-whisper",
+            "room": self.room,
+            "preciseModel": self.precise_name or "",
         })
+
+    def refresh_vocabulary(self, force=False):
+        """上传新材料后 60 秒内自动更新 Whisper 的术语先验。"""
+        now = time.time()
+        if not force and now - self.last_vocab_refresh < VOCAB_REFRESH_SEC:
+            return
+        self.last_vocab_refresh = now
+        data = self._get("/api/listening/vocabulary")
+        terms = data.get("terms") or []
+        prompt = data.get("prompt") or ""
+        if prompt or terms:
+            self.terms = [str(t) for t in terms][:80]
+            self.vocabulary = prompt
+            print(f"[术语表] 已从答辩材料载入 {len(self.terms)} 个专有词"
+                  + (f" · 复核模型 {os.path.basename(str(self.precise_name))}" if self.precise_name else ""))
+        elif self.vocabulary:
+            print(f"[术语表] 使用命令行 --vocabulary：{self.vocabulary[:80]}")
 
     def load_model(self):
         print(f"[加载] 本地 Whisper 模型：{self.model_name}（device={self.device}, compute_type={self.compute_type}）")
@@ -201,7 +264,56 @@ class LoopbackWhisperAgent:
             download_root=os.environ.get("HF_HOME"),
         )
         self.backend = "cuda" if self.device == "cuda" else "cpu"
+        if self.precise_name:
+            path = str(self.precise_name)
+            if os.path.isfile(os.path.join(path, "model.bin")) or os.path.isdir(path) or "/" not in path and "\\" not in path:
+                try:
+                    print(f"[加载] 高精度复核模型：{path}（仅低置信度时使用）")
+                    self.precise_model = WhisperModel(
+                        path, device=self.device, compute_type=self.compute_type,
+                        cpu_threads=self.cpu_threads, download_root=os.environ.get("HF_HOME"),
+                    )
+                except Exception as e:
+                    print(f"[提示] 复核模型加载失败，将退化为 beam search 复核：{e}")
+                    self.precise_model = None
+                    self.precise_name = ""
         print(f"[就绪] 本地 Whisper 已加载（{self.backend}）")
+
+    def transcribe_once(self, audio, model=None, beam_size=None):
+        """返回 (text, avg_logprob, no_speech_prob, compression_ratio)。"""
+        segments, _ = (model or self.model).transcribe(
+            audio,
+            language="zh",
+            beam_size=beam_size or self.beam_size,
+            temperature=0,
+            vad_filter=False,
+            initial_prompt=self.vocabulary or None,
+            condition_on_previous_text=False,
+        )
+        parts, logprobs, nospeech, ratios = [], [], [], []
+        for seg in segments:
+            parts.append(seg.text)
+            logprobs.append(float(getattr(seg, "avg_logprob", -0.4) or -0.4))
+            nospeech.append(float(getattr(seg, "no_speech_prob", 0.1) or 0.1))
+            ratios.append(float(getattr(seg, "compression_ratio", 1.0) or 1.0))
+        text = "".join(parts).strip()
+        if not parts:
+            return "", -2.0, 1.0, 1.0
+        return (
+            text,
+            sum(logprobs) / len(logprobs),
+            sum(nospeech) / len(nospeech),
+            max(ratios),
+        )
+
+    @staticmethod
+    def is_low_confidence(text, avg_logprob, no_speech_prob, compression_ratio, threshold):
+        if not text:
+            return True
+        # 重复单字/乱码也是典型的低质量转写
+        if len(text) >= 8 and re.search(r"(.)\1{5,}", text):
+            return True
+        return avg_logprob < threshold or no_speech_prob > HIGH_NOSPEECH or compression_ratio > 2.4
 
     @staticmethod
     def remove_overlap(previous, current):
@@ -233,6 +345,7 @@ class LoopbackWhisperAgent:
             except queue.Empty:
                 continue
             try:
+                self.refresh_vocabulary()
                 audio = pcm_to_float32(pcm)
                 # 去掉尾部静音帧，减少无效推理（VAD 分段会附带约 0.5s 静音）
                 tail = len(audio)
@@ -241,29 +354,56 @@ class LoopbackWhisperAgent:
                     if float(np.sqrt(np.mean(window ** 2))) >= RMS_THRESHOLD:
                         break
                     tail -= FRAME_BYTES // 2
-                segments, _ = self.model.transcribe(
-                    audio[:max(tail + FRAME_BYTES // 2, SAMPLE_RATE // 5)],
-                    language="zh",
-                    beam_size=self.beam_size,
-                    temperature=0,
-                    vad_filter=False,
-                    initial_prompt=self.vocabulary or None,
-                    condition_on_previous_text=False,
-                )
-                text = "".join(seg.text for seg in segments).strip()
+                audio = audio[:max(tail + FRAME_BYTES // 2, SAMPLE_RATE // 5)]
+
+                # 第一遍：base + 贪婪解码，正常发音到此结束（不额外增加延迟）
+                text, logprob, nospeech, ratio = self.transcribe_once(audio)
                 if not text:
                     continue
+                low = self.is_low_confidence(text, logprob, nospeech, ratio, self.low_logprob)
+                candidates = []
+                precise_used = False
+                if low:
+                    # 第二遍：仅模糊发音触发，使用高精度模型 + beam search
+                    precise_used = True
+                    alt, alt_logprob, alt_nospeech, alt_ratio = self.transcribe_once(
+                        audio,
+                        model=self.precise_model or self.model,
+                        beam_size=5 if self.precise_model else max(5, self.beam_size),
+                    )
+                    if alt and alt != text:
+                        candidates.append(alt)
+                    # 复核结果置信度更高时优先采用
+                    if alt and alt_logprob > logprob and not self.is_low_confidence(alt, alt_logprob, alt_nospeech, alt_ratio, self.low_logprob - 0.15):
+                        candidates = [t for t in candidates if t != alt]
+                        candidates.insert(0, text)
+                        text, logprob = alt, alt_logprob
+                        nospeech = alt_nospeech
+                        print(f"[复核] 采用高精度结果：{text}")
+                    else:
+                        print(f"[复核] 保留原始结果，提供候选供大模型消歧（logprob={logprob:.2f}）")
+                    # 复核后仍高度疑似「没有人在说话」→ 直接丢弃，避免噪声触发一次无意义的回答
+                    if nospeech > 0.80 and (not alt or alt_nospeech > 0.80):
+                        print("[过滤] 判定为背景噪声，未推送")
+                        continue
+
                 text = self.remove_overlap(self.previous_text, text)
                 if not text:
                     continue
                 self.previous_text = (self.previous_text + text).strip()[-200:]
                 if self.is_duplicate_or_filler(text):
                     continue
-                print(f"[老师提问] {text}")
+                print(f"[老师提问] {text}{'  (低置信度·已复核)' if low else ''}")
                 self._post("/api/listening/push", {
                     "text": text,
                     "source": "loopback-whisper",
                     "autoAnswer": self.auto_answer,
+                    "room": self.room,
+                    "confidence": "low" if low else "high",
+                    "avgLogprob": round(logprob, 3),
+                    "preciseUsed": precise_used,
+                    "candidates": candidates[:3],
+                    "terms": self.terms[:60],
                 })
             except Exception as e:
                 print(f"[错误] 转写失败：{e}")
@@ -273,6 +413,7 @@ class LoopbackWhisperAgent:
     def run(self):
         require_deps()
         self.load_model()
+        self.refresh_vocabulary(force=True)
         speaker = sc.default_speaker()
         loopback = sc.get_microphone(speaker.name, include_loopback=True)
         print(f"[采集] 扬声器回路：{speaker.name}（不采集麦克风）")
@@ -318,19 +459,32 @@ class LoopbackWhisperAgent:
             self.stop_event.wait(4)
 
 
+def default_precise_model():
+    """仅在低置信度时使用的复核模型，优先复用本地已下载的 small。"""
+    path = os.path.join(MODELS_DIR, "faster-whisper-small")
+    return path if os.path.isfile(os.path.join(path, "model.bin")) else ""
+
+
 def main():
     parser = argparse.ArgumentParser(description="Noetix-Orin 扬声器回路录音 + 本地 Whisper 转写代理")
-    parser.add_argument("--url", default="http://127.0.0.1:3000", help="Web 服务地址")
+    parser.add_argument("--url", default=os.environ.get("DEFENSE_SERVER_URL", "http://127.0.0.1:3000"), help="Web 服务地址（本机或线上域名）")
     parser.add_argument("--model", default=None, help="Whisper 模型：默认使用本地预装的 base（最快实时）；也可填 tiny/small/medium/large-v3-turbo 或本地路径")
+    parser.add_argument("--precise-model", default=None, help="低置信度复核模型；默认本地 faster-whisper-small，填空字符串可关闭")
+    parser.add_argument("--confidence-threshold", type=float, default=LOW_LOGPROB, help=f"平均 logprob 低于此值判为模糊发音（默认 {LOW_LOGPROB}）")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--compute-type", default="int8", help="int8 / int8_float16 / float16 / float32")
-    parser.add_argument("--beam-size", type=int, default=1, help="解码束宽，实时场景用 1（贪婪解码，最快）；填 5 可略提准确率")
+    parser.add_argument("--beam-size", type=int, default=1, help="解码束宽，实时场景用 1（贪婪解码，最快）；复核时自动用 5")
     parser.add_argument("--cpu-threads", type=int, default=4, help="CPU 推理线程数（默认 4，过高反而变慢）")
-    parser.add_argument("--token", default="", help="可选：DEFENSE_LOOPBACK_TOKEN 校验令牌")
-    parser.add_argument("--vocabulary", default="", help="可选：论文题目与专业术语，提升中文识别准确率")
+    parser.add_argument("--token", default="", help="可选：DEFENSE_ACCESS_TOKEN / DEFENSE_LOOPBACK_TOKEN 校验令牌")
+    parser.add_argument("--room", default=os.environ.get("DEFENSE_ROOM", ""), help="房间码：线上多人使用时只把转写推给同一房间的浏览器")
+    parser.add_argument("--vocabulary", default="", help="可选：额外的论文题目与专业术语（会自动合并服务端从材料抽取的词表）")
     parser.add_argument("--no-auto-answer", action="store_true", help="只推送转写文本，不自动触发回答")
     args = parser.parse_args()
     args.model = args.model or default_model()
+    if args.precise_model is None:
+        args.precise_model = default_precise_model()
+    if args.device == "auto":
+        args.device = "cpu"
     try:
         LoopbackWhisperAgent(args).run()
     except RuntimeError as e:
