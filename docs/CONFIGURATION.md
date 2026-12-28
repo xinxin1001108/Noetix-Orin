@@ -31,7 +31,7 @@ pip install "soundcard>=0.4.6" faster-whisper
 想指定线上地址或房间码，可在项目根目录建 `proxy.conf`（不提交到仓库）：
 
 ```
-url=https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC
+url=https://thesis-defense-listen.app.Orin.host/?sharecode=5XDZZRLWKC
 room=abc123
 ```
 
