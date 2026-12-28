@@ -88,7 +88,7 @@ room=abc123
 也可用命名参数覆盖（**CMD 和 PowerShell 都写 `.\` 前缀**，PowerShell 默认不从当前目录加载命令）：
 
 ```bat
-.\start-loopback.bat --url "[https://.../?sharecode=...](https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC)" --room abc123
+.\start-loopback.bat --url "[https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC]" --room abc123
 ```
 
 参数会原样传给 Python 脚本（如 `--beam-size 5`），配置文件的值只是默认值。非 Windows 或喜欢手动时，在**项目根目录**打开终端运行 `python -u tools/loopback_whisper.py --url "..." --room abc123`。
