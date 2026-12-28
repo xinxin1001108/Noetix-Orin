@@ -2,7 +2,7 @@
 
 > 扬声器回路录音 + 本地 Whisper 转写 + 用户 API 流式作答 · 照着念就能答
 
-本项目基于 [bitshowmaker-rgb/InterviewPracticeDesktop](https://github.com/bitshowmaker-rgb/InterviewPracticeDesktop) 改造，完整保留「**WASAPI 扬声器回路录音 + 本地 Whisper 离线中文转写 + OpenAI 兼容大模型 SSE 流式回答**」核心链路，并把场景从求职面试切换为**本科毕业设计答辩**：
+本项目围绕「**WASAPI 扬声器回路录音 + 本地 Whisper 离线中文转写 + OpenAI 兼容大模型 SSE 流式回答**」核心链路来进行设计，场景围绕**本科毕业设计答辩**来进行使用：
 
 1. **听老师问**：Windows 本地代理采集默认扬声器播放的声音（线上答辩中老师说话，不采集麦克风），沿用参考项目的 16 kHz / 20 ms 端点检测与断句逻辑，由本地 Whisper 离线转写，**音频始终不出本机**。
 2. **给模型背景**：你提前上传的 **PPT / PDF / Word** 答辩材料，相当于参考项目中的「简历 + JD」，经页/节级解析与片段检索后注入提示词，让模型清楚你的毕设做了什么、结论依据在哪一页。
