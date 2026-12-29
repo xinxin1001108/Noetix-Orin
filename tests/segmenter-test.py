@@ -50,7 +50,7 @@ def run():
     feed(seg, 120, 15)  # 2.4s 语音 + 300ms 静音
     check(len(finals) == 1, "长句说完 2.2s 后，280ms 停顿即断句")
     check(len(previews) >= 1, "说话过程中触发了实时预览快照")
-    check(len(previews) <= 3, "预览按约 1.2s 节流，不会每帧都推理")
+    check(len(previews) <= 4, "预览按约 0.8s 节流，不会每帧都推理")
 
     # 3. 静音续接：tick 在采集卡顿时强制收尾
     seg, finals, previews = make()
@@ -70,6 +70,23 @@ def run():
           "logprob=-0.65 判为模糊发音")
     check(not mod.LoopbackWhisperAgent.is_low_confidence("你的框架是什么", -0.30, 0.1, 1.0, mod.LOW_LOGPROB),
           "清晰发音不触发复核")
+
+    # 6. Whisper 重复幻觉（截图中「卫生、卫生…」）与速度相关常数
+    loop = "卫生、" * 20
+    check(mod.is_repetition_loop(loop), "识别「卫生、卫生…」重复幻觉")
+    check(mod.is_repetition_loop("轻轻" * 24), "识别单字循环幻觉")
+    check(mod.is_repetition_loop("介绍一下你的PPT、" * 8), "识别长短语循环幻觉")
+    check(not mod.is_repetition_loop("请介绍一下你的PPT的主要创新点"), "不误杀正常提问")
+    check(mod.LoopbackWhisperAgent.is_low_confidence(loop, -0.13, 0.83, 17.68, mod.LOW_LOGPROB),
+          "重复幻觉判为低置信度")
+    check(mod.PREVIEW_MIN_SEC == 0.6 and mod.PREVIEW_INTERVAL_SEC == 0.8,
+          "实时预览 0.6s 起、每 0.8s 一次")
+    check(mod.MAX_SEGMENT_SEC == 12.0, "最长分段收敛到 12s")
+    check(mod.VAD_PARAMETERS["min_silence_duration_ms"] == 700, "Silero VAD 静音过滤已配置")
+    check(mod.HARD_NOSPEECH == 0.75 and mod.HARD_COMPRESSION == 3.0,
+          "重复幻觉/背景噪声硬过滤阈值就位")
+    check(mod.MAX_FINAL_TOKENS == 96 and mod.MAX_PREVIEW_TOKENS == 48,
+          "解码 token 上限给幻觉循环设耗时天花板")
 
     print("\n分段器低延迟测试全部通过！")
 

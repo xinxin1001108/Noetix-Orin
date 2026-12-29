@@ -163,8 +163,24 @@ async function run() {
     });
     assert.strictEqual(pushed.data.ok, true);
     assert.strictEqual((await readEvent('transcript')).text, '请说明你的创新点');
+    // 重复幻觉：草稿不显示、final 不广播、绝不触发大模型作答
+    const loop = '卫生、'.repeat(20);
+    const badDraft = await jsonFetch(`${base}/api/listening/partial`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: loop }),
+    });
+    assert.strictEqual(badDraft.data.ok, true);
+    assert.strictEqual((await readEvent('partial')).text, '');
+    const badPush = await jsonFetch(`${base}/api/listening/push`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: loop, source: 'loopback-whisper', autoAnswer: true }),
+    });
+    assert.strictEqual(badPush.data.filtered, 'repetition-loop');
+    assert.strictEqual(badPush.data.clients, undefined);
     ac.abort();
-    console.log('[PASS] /api/listening/agent + events + partial + push');
+    console.log('[PASS] /api/listening/agent + events + partial + push + 重复幻觉过滤');
 
     // 9. 无 ASR 密钥时的明确错误提示
     const asrForm = new FormData();

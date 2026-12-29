@@ -609,7 +609,9 @@ function clearPartialUI() {
 /** 说话过程中的草稿文字：即时显示，但绝不触发大模型作答。 */
 function showPartialTranscript(text) {
   if (state.paused || !state.listening) return;
-  const clean = String(text || '').trim();
+  let clean = String(text || '').trim();
+  // 重复幻觉草稿不上屏，避免「卫生、卫生…」这类短语句反复刷新转写框
+  if (window.DefenseQuality?.isRepetitionLoop(clean)) clean = '';
   state.partialText = clean;
   setListenStatus(clean ? `正在听：${clean.slice(-42)}` : '正在聆听老师说话…', 'live');
   const input = $('transcriptInput');
@@ -622,6 +624,12 @@ function showPartialTranscript(text) {
 
 function onTranscript(text, source, meta = null) {
   if (state.paused) return;
+  // 前端最后一道防线：任何来源（浏览器识别 / API 转写 / 回环代理）的循环幻觉都不触发作答
+  if (window.DefenseQuality?.isRepetitionLoop(text)) {
+    setListenStatus('已过滤一段重复的识别噪声，未触发生成', 'live');
+    clearPartialUI();
+    return;
+  }
   clearPartialUI();
   const label = { browser: '浏览器识别', api: 'API 转写', file: '音频文件', loopback: '回环代理', 'loopback-whisper': '本地 Whisper' }[source] || '转写';
   const low = meta?.confidence === 'low';

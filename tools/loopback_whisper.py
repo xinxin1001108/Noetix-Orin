@@ -11,9 +11,10 @@ Noetix-Orin · Windows 扬声器回路录音 + 本地 Whisper 转写代理
 
 针对「说话了却迟迟没识别到」的低延迟设计：
   1) 自适应断句：短句沿用 500ms 静音避免句中停顿被切碎；说够 2.2s 后 280ms 停顿即断句；
-  2) 实时预览：老师说话过程中每约 1.2s 用当前音频做一次轻量转写，先推 partial 文本给页面显示，
-     不触发作答；真正断句后再推 final，覆盖草稿并调用大模型；
-  3) 转写队列 20ms 轮询、尾部静音裁剪，消除排队与无效推理开销。
+  2) 实时预览：从开口 0.6s 起每约 0.8s 用独立的 tiny 实例转写一次快照，先推 partial 文本给页面显示，
+     不触发作答也不与 final 抢模型；真正断句后再推 final，覆盖草稿并调用大模型；
+  3) Silero VAD 跳过静音帧（实测 5s 纯静音 2478ms → 189ms）、最长分段 12s、队列 20ms 轮询、
+     尾部静音裁剪、重复幻觉硬过滤（不做无谓的 small+beam5 复核）。
 
 针对「模糊发音识别不准」的三层纠错：
   1) 自动从服务端已上传的答辩材料抽取术语表，作为 Whisper 的 initial_prompt（零延迟）；
@@ -84,10 +85,19 @@ FAST_SILENCE_MS = 280   # 长句：已经说够之后稍作停顿就断句，明
 LONG_SPEECH_FRAMES = 110  # 2.2 s 有效语音后启用快速断句
 TICK_IDLE_SEC = 0.25      # 采集卡顿时强制收尾
 QUEUE_POLL_SEC = 0.02     # 转写队列轮询间隔（原 0.3s 会白等）
-PREVIEW_MIN_SEC = 1.1     # 语音持续多久后开始实时预览
-PREVIEW_INTERVAL_SEC = 1.2  # 预览节流
-PREVIEW_MAX_SEC = 6.0     # 单次预览音频上限，控制推理耗时
+PREVIEW_MIN_SEC = 0.6     # 语音持续多久后开始实时预览（tiny 模型推理快，可以更早出字）
+PREVIEW_INTERVAL_SEC = 0.8  # 预览节流
+PREVIEW_MAX_SEC = 4.0     # 单次预览音频上限，控制推理耗时
+MAX_SEGMENT_SEC = 12.0    # 最长分段（原来 16s，长段解码时间与幻觉概率都更高）
 DEDUP_WINDOW_MS = 2 * 60 * 1000
+# Silero VAD：直接跳过静音帧，实测 5s 纯静音 2478ms → 189ms，且不再吐重复幻觉
+VAD_PARAMETERS = {"min_silence_duration_ms": 700, "speech_pad_ms": 150}
+# 解码层的硬过滤：这类段落是幻觉/噪声，再花 2~6s 做 small+beam5 复核毫无意义
+HARD_NOSPEECH = 0.75
+HARD_COMPRESSION = 3.0
+# 解码 token 上限：正常提问远用不到；幻觉循环会被硬截断，保证最坏耗时可控
+MAX_FINAL_TOKENS = 96
+MAX_PREVIEW_TOKENS = 48
 FILLER_WORD = r"(?:好的?|谢谢|嗯+|啊+|哦+|ok|thanks|yes|no|可以|明白了|知道了|了解|收到)"
 FILLER_RE = re.compile(rf"^(?:{FILLER_WORD}|[。！!~～,.，\s])+$", re.I)
 # 低置信度判定：平均 logprob 越低 / no_speech_prob 越高，越可能是模糊发音或噪声
@@ -99,6 +109,34 @@ VOCAB_REFRESH_SEC = 60
 
 def normalize(text):
     return re.sub(r"[^a-z0-9\u4e00-\u9fa5+#]", "", (text or "").lower())
+
+
+def repetition_info(text):
+    """检测「同一片段连续重复」的 Whisper 幻觉循环，与 lib/repetition.js 规则一致。"""
+    s = normalize(text)
+    n = len(s)
+    info = {"loop": False, "unit": "", "repeats": 0, "coverage": 0.0, "length": n}
+    if n < 8:
+        return info
+    best = (0, 0.0, "")
+    for size in range(1, min(12, n // 4) + 1):
+        for i in range(0, n - size * 4 + 1):
+            unit = s[i:i + size]
+            count, j = 1, i + size
+            while j + size <= n and s[j:j + size] == unit:
+                count += 1
+                j += size
+            if count >= 4:
+                coverage = count * size / n
+                if coverage > best[1]:
+                    best = (count, coverage, unit)
+    info.update(repeats=best[0], coverage=best[1], unit=best[2])
+    info["loop"] = best[0] >= 4 and best[1] >= 0.65
+    return info
+
+
+def is_repetition_loop(text):
+    return repetition_info(text)["loop"]
 
 
 def frame_rms(frame_bytes):
@@ -118,9 +156,10 @@ class PcmSpeechSegmenter:
     """
 
     def __init__(self, on_segment, on_preview=None, fast_silence_ms=FAST_SILENCE_MS,
-                 safe_silence_ms=SAFE_SILENCE_MS):
+                 safe_silence_ms=SAFE_SILENCE_MS, preview_min_sec=PREVIEW_MIN_SEC):
         self.on_segment = on_segment
         self.on_preview = on_preview
+        self.preview_min_sec = preview_min_sec
         self.fast_frames = max(6, int(fast_silence_ms / 20))
         self.safe_frames = max(self.fast_frames, int(safe_silence_ms / 20))
         self.preview_next = 0.0
@@ -165,7 +204,7 @@ class PcmSpeechSegmenter:
         if self.silence_frames >= threshold:
             self.emit()
             return
-        if len(self.active) * FRAME_BYTES >= SAMPLE_RATE * 2 * 16:
+        if len(self.active) * FRAME_BYTES >= SAMPLE_RATE * 2 * MAX_SEGMENT_SEC:
             self.emit(retain_overlap=True)
             return
         self.maybe_preview()
@@ -175,7 +214,7 @@ class PcmSpeechSegmenter:
         if not self.on_preview or self.speech_frames < MIN_SPEECH_FRAMES:
             return
         seconds = len(self.active) * 0.02
-        if seconds < PREVIEW_MIN_SEC or seconds < self.preview_next:
+        if seconds < self.preview_min_sec or seconds < self.preview_next:
             return
         self.preview_next = seconds + PREVIEW_INTERVAL_SEC
         max_frames = int(PREVIEW_MAX_SEC / 0.02)
@@ -211,11 +250,16 @@ class LoopbackWhisperAgent:
         self.model_lock = threading.Lock()
         self.final_busy = threading.Event()
         self.preview_enabled = not args.no_preview
+        self.preview_min_sec = args.min_preview_sec
+        self.vad_enabled = not args.no_vad
+        self.last_preview_text = ""
+        self.preview_model = None
         self.fast_silence_ms = args.silence_ms
         self.model_name = args.model
         self.device = args.device
         self.compute_type = args.compute_type
         self.beam_size = args.beam_size
+        self.max_final_tokens = args.max_new_tokens
         self.cpu_threads = args.cpu_threads
         self.vocabulary = args.vocabulary or ""
         self.terms = []
@@ -277,6 +321,8 @@ class LoopbackWhisperAgent:
             "room": self.room,
             "preciseModel": self.precise_name or "",
             "preview": self.preview_enabled,
+            "previewModel": "faster-whisper-tiny" if self.preview_model else "",
+            "vad": self.vad_enabled,
         })
 
     def refresh_vocabulary(self, force=False):
@@ -308,6 +354,18 @@ class LoopbackWhisperAgent:
             download_root=os.environ.get("HF_HOME"),
         )
         self.backend = "cuda" if self.device == "cuda" else "cpu"
+        # 预览用独立的 tiny 模型：与 final 完全不抢同一个模型实例，草稿出字更快也不拖慢正题
+        if self.preview_enabled:
+            tiny_path = os.path.join(MODELS_DIR, "faster-whisper-tiny")
+            if os.path.isfile(os.path.join(tiny_path, "model.bin")):
+                try:
+                    print("[加载] 实时预览模型：faster-whisper-tiny（独立实例，2 线程）")
+                    self.preview_model = WhisperModel(
+                        tiny_path, device=self.device, compute_type=self.compute_type,
+                        cpu_threads=2, download_root=os.environ.get("HF_HOME"),
+                    )
+                except Exception as e:
+                    print(f"[提示] 预览模型加载失败，回退复用主模型：{e}")
         if self.precise_name:
             path = str(self.precise_name)
             if os.path.isfile(os.path.join(path, "model.bin")) or os.path.isdir(path) or "/" not in path and "\\" not in path:
@@ -323,17 +381,26 @@ class LoopbackWhisperAgent:
                     self.precise_name = ""
         print(f"[就绪] 本地 Whisper 已加载（{self.backend}）")
 
-    def transcribe_once(self, audio, model=None, beam_size=None):
-        """返回 (text, avg_logprob, no_speech_prob, compression_ratio)。"""
-        segments, _ = (model or self.model).transcribe(
-            audio,
-            language="zh",
-            beam_size=beam_size or self.beam_size,
-            temperature=0,
-            vad_filter=False,
-            initial_prompt=self.vocabulary or None,
-            condition_on_previous_text=False,
-        )
+    def transcribe_once(self, audio, model=None, beam_size=None, max_new_tokens=None):
+        """返回 (text, avg_logprob, no_speech_prob, compression_ratio)。
+
+        默认开启 Silero VAD：静音段直接跳过解码，既省时也避免 Whisper 在静音上循环幻觉。
+        max_new_tokens 给循环幻觉设最坏耗时上限，正常提问不受影响。
+        """
+        kwargs = {
+            "language": "zh",
+            "beam_size": beam_size or self.beam_size,
+            "temperature": 0,
+            "max_new_tokens": max_new_tokens or (
+                MAX_PREVIEW_TOKENS if self.preview_model and model is self.preview_model
+                else self.max_final_tokens),
+            "vad_filter": self.vad_enabled,
+            "initial_prompt": self.vocabulary or None,
+            "condition_on_previous_text": False,
+        }
+        if self.vad_enabled:
+            kwargs["vad_parameters"] = VAD_PARAMETERS
+        segments, _ = (model or self.model).transcribe(audio, **kwargs)
         parts, logprobs, nospeech, ratios = [], [], [], []
         for seg in segments:
             parts.append(seg.text)
@@ -354,8 +421,8 @@ class LoopbackWhisperAgent:
     def is_low_confidence(text, avg_logprob, no_speech_prob, compression_ratio, threshold):
         if not text:
             return True
-        # 重复单字/乱码也是典型的低质量转写
-        if len(text) >= 8 and re.search(r"(.)\1{5,}", text):
+        # 重复单字/短语循环也是典型的低质量转写
+        if is_repetition_loop(text) or (len(text) >= 8 and re.search(r"(.)\1{5,}", text)):
             return True
         return avg_logprob < threshold or no_speech_prob > HIGH_NOSPEECH or compression_ratio > 2.4
 
@@ -379,6 +446,12 @@ class LoopbackWhisperAgent:
                 del self.recent[k]
         if key in self.recent:
             return True
+        # 同一句话被切成「卫生、卫生」/「卫生、卫生、卫生」等近似片段时，8 秒内不再重复作答
+        for k, t in self.recent.items():
+            if now - t > 8000:
+                continue
+            if (key in k or k in key) and abs(len(key) - len(k)) <= 6:
+                return True
         self.recent[key] = now
         return False
 
@@ -398,6 +471,10 @@ class LoopbackWhisperAgent:
         text, logprob, nospeech, ratio = self.transcribe_once(audio)
         if not text:
             return None
+        # 硬过滤：重复幻觉 / 明显的非语音噪声直接丢弃，不做 2~6s 的无谓复核
+        if is_repetition_loop(text) or ratio > HARD_COMPRESSION or nospeech > HARD_NOSPEECH:
+            print(f"[过滤] 重复幻觉或背景噪声，未推送（cr={ratio:.1f}, ns={nospeech:.2f}）")
+            return None
         low = self.is_low_confidence(text, logprob, nospeech, ratio, self.low_logprob)
         candidates = []
         precise_used = False
@@ -408,6 +485,8 @@ class LoopbackWhisperAgent:
                 model=self.precise_model or self.model,
                 beam_size=5 if self.precise_model else max(5, self.beam_size),
             )
+            if alt and (is_repetition_loop(alt) or alt_ratio > HARD_COMPRESSION):
+                alt = ""  # 复核结果同样是循环幻觉，不参与消歧
             if alt and alt != text:
                 candidates.append(alt)
             if alt and alt_logprob > logprob and not self.is_low_confidence(
@@ -421,6 +500,9 @@ class LoopbackWhisperAgent:
                 print(f"[复核] 保留原始结果，提供候选供大模型消歧（logprob={logprob:.2f}）")
             if nospeech > 0.80 and (not alt or alt_nospeech > 0.80):
                 print("[过滤] 判定为背景噪声，未推送")
+                return None
+            if is_repetition_loop(text):
+                print("[过滤] 复核后仍是重复幻觉，未推送")
                 return None
         return {
             "text": text, "logprob": logprob, "low": low,
@@ -443,9 +525,14 @@ class LoopbackWhisperAgent:
                 if not result:
                     continue
                 text = self.remove_overlap(self.previous_text, result["text"])
+                if is_repetition_loop(text):
+                    print("[过滤] 重叠裁剪后仍是重复短语，未推送")
+                    self._post("/api/listening/partial", {"text": "", "room": self.room}, timeout=2)
+                    continue
                 if not text:
                     continue
                 self.previous_text = (self.previous_text + text).strip()[-200:]
+                self.last_preview_text = ""
                 if self.is_duplicate_or_filler(text):
                     continue
                 print(f"[老师提问] {text}{'  (低置信度·已复核)' if result['low'] else ''}")
@@ -469,6 +556,21 @@ class LoopbackWhisperAgent:
                 self.final_busy.clear()
                 self.queue.task_done()
 
+    def preview_transcribe(self, audio):
+        """预览推理：优先用独立 tiny 实例；没有 tiny 时非阻塞复用主模型并给 final 让路。"""
+        if self.preview_model:
+            text, *_ = self.transcribe_once(audio, model=self.preview_model)
+            return text
+        if self.final_busy.is_set() or not self.model_lock.acquire(blocking=False):
+            return ""
+        try:
+            if self.final_busy.is_set():
+                return ""
+            text, *_ = self.transcribe_once(audio)
+            return text
+        finally:
+            self.model_lock.release()
+
     def preview_worker(self):
         """说话过程中的草稿转写：只推 partial 显示，绝不触发大模型作答。"""
         while not self.stop_event.is_set():
@@ -479,21 +581,18 @@ class LoopbackWhisperAgent:
             try:
                 if self.final_busy.is_set():
                     continue
-                # final 段正在推理时直接放弃本轮预览，保证「说完立刻出字」不受拖累
-                if not self.model_lock.acquire(blocking=False):
+                audio = self.trim_silence(pcm_to_float32(pcm))
+                text = self.preview_transcribe(audio)
+                clean = self.remove_overlap(self.previous_text, text)[:500]
+                # 太短或重复幻觉的草稿不显示，避免「卫生、卫生…」这类短语句刷屏
+                if not clean or len(normalize(clean)) < 3 or is_repetition_loop(clean):
+                    clean = ""
+                if clean == self.last_preview_text:
                     continue
-                try:
-                    if self.final_busy.is_set():
-                        continue
-                    audio = self.trim_silence(pcm_to_float32(pcm))
-                    text, *_ = self.transcribe_once(audio)
-                    clean = self.remove_overlap(self.previous_text, text)
-                    if clean and len(clean) >= 2:
-                        self._post("/api/listening/partial", {
-                            "text": clean[:500], "room": self.room,
-                        }, timeout=2)
-                finally:
-                    self.model_lock.release()
+                self.last_preview_text = clean
+                self._post("/api/listening/partial", {
+                    "text": clean, "room": self.room,
+                }, timeout=2)
             except Exception as e:
                 print(f"[提示] 预览转写失败：{e}")
             finally:
@@ -525,6 +624,7 @@ class LoopbackWhisperAgent:
             lambda pcm: self.queue.put(pcm) if not self.queue.full() else None,
             on_preview=self.queue_preview,
             fast_silence_ms=self.fast_silence_ms,
+            preview_min_sec=self.preview_min_sec,
         )
         worker = threading.Thread(target=self.transcribe_worker, daemon=True)
         worker.start()
@@ -534,7 +634,9 @@ class LoopbackWhisperAgent:
         hb.start()
         self.heartbeat("running")
         print(f"[监听中] 自适应断句 {self.fast_silence_ms}/{SAFE_SILENCE_MS}ms"
-              + ("，实时预览已开启" if self.preview_enabled else "，实时预览已关闭")
+              + ("，实时预览已开启" + ("（tiny）" if self.preview_model else "（主模型）")
+                 if self.preview_enabled else "，实时预览已关闭")
+              + ("，静音过滤 VAD 已开启" if self.vad_enabled else "，静音过滤 VAD 已关闭")
               + "；Ctrl+C 退出。")
 
         try:
@@ -584,6 +686,9 @@ def main():
     parser.add_argument("--confidence-threshold", type=float, default=LOW_LOGPROB, help=f"平均 logprob 低于此值判为模糊发音并触发高精度复核（默认 {LOW_LOGPROB}）")
     parser.add_argument("--silence-ms", type=int, default=FAST_SILENCE_MS, help=f"长句快速断句的静音毫秒数（默认 {FAST_SILENCE_MS}，短句仍用 {SAFE_SILENCE_MS}ms）")
     parser.add_argument("--no-preview", action="store_true", help="关闭说话过程中的实时预览转写（低配机器可省 CPU）")
+    parser.add_argument("--no-vad", action="store_true", help="关闭 Silero 静音过滤（默认开启，可显著降低幻觉与转写耗时）")
+    parser.add_argument("--min-preview-sec", type=float, default=PREVIEW_MIN_SEC, help=f"说话多久后开始实时预览（默认 {PREVIEW_MIN_SEC}s）")
+    parser.add_argument("--max-new-tokens", type=int, default=MAX_FINAL_TOKENS, help=f"单段最多解码 token 数，用于限制幻觉循环耗时（默认 {MAX_FINAL_TOKENS}）")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--compute-type", default="int8", help="int8 / int8_float16 / float16 / float32")
     parser.add_argument("--beam-size", type=int, default=1, help="解码束宽，实时场景用 1（贪婪解码，最快）；复核时自动用 5")
