@@ -161,6 +161,8 @@
       this.onStatus = callbacks.onStatus || (() => {});
       this.onLevel = callbacks.onLevel || (() => {});
       this.onTranscript = callbacks.onTranscript || (() => {});
+      // 说话过程中的草稿文字（不触发作答，只用于即时显示识别结果）
+      this.onPartial = callbacks.onPartial || (() => {});
       this.onError = callbacks.onError || (() => {});
       this.room = callbacks.room || '';
       this.accessToken = callbacks.accessToken || '';
@@ -414,6 +416,12 @@
         let payload;
         try { payload = JSON.parse(e.data); } catch (_) { return; }
         this.submitText(payload.text, payload.source || 'loopback', payload);
+      });
+      es.addEventListener('partial', (e) => {
+        if (!this.active || this.paused) return;
+        let payload;
+        try { payload = JSON.parse(e.data); } catch (_) { return; }
+        this.onPartial(payload.text || '');
       });
       const handleAgent = (e) => {
         let payload;

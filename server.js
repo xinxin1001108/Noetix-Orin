@@ -11,6 +11,8 @@ const { selectContext } = require('./lib/retrieval');
 const { streamAnswer, streamChat, testConnection, MODE_META } = require('./lib/llm');
 const { buildVocabulary } = require('./lib/vocabulary');
 const { transcribeAudio } = require('./lib/asr');
+const { buildVisionMessages, VISION_MODE_LABEL } = require('./lib/vision');
+const { isRepetitionLoop } = require('./lib/repetition');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -23,7 +25,8 @@ const MAX_FILE_SIZE = 40 * 1024 * 1024; // 40 MB / 文件
 
 store.ensureDirs();
 
-app.use(express.json({ limit: '4mb' }));
+// 截屏识图会带一张 base64 图片，所以 JSON 体积上限需要高于普通问答
+app.use(express.json({ limit: '14mb' }));
 
 // 公网多人使用时防止陌生人随意改设置 / 推送转写。EventSource 不能自定义 header，故同时支持 ?token=
 app.use('/api', (req, res, next) => {
@@ -205,14 +208,36 @@ app.get('/api/listening/events', (req, res) => {
   });
 });
 
+/**
+ * 说话过程中的「草稿转写」：只更新页面上的识别中文字，不触发大模型作答。
+ * 让用户在老师开口时就能看到识别结果，而不是等整句断句后才第一次出字。
+ */
+app.post('/api/listening/partial', (req, res) => {
+  if (LOOPBACK_TOKEN && String(req.headers['x-loopback-token'] || '') !== LOOPBACK_TOKEN) {
+    return res.status(401).json({ error: '回环代理令牌不匹配。' });
+  }
+  const raw = String(req.body?.text || '').trim().slice(0, 500);
+  // 重复幻觉草稿不显示：Whisper 在静音/背景音上会循环吐同一短语
+  const clean = isRepetitionLoop(raw) ? '' : raw;
+  const room = roomOf(req);
+  const payload = { text: clean, at: new Date().toISOString() };
+  let clients = broadcastListening('partial', payload, room);
+  if (room) clients += broadcastListening('partial', payload, '');
+  res.json({ ok: true, clients, room });
+});
+
 app.post('/api/listening/push', (req, res) => {
   if (LOOPBACK_TOKEN && String(req.headers['x-loopback-token'] || '') !== LOOPBACK_TOKEN) {
     return res.status(401).json({ error: '回环代理令牌不匹配。' });
   }
   const { text = '', source = 'loopback', autoAnswer = true } = req.body || {};
   const clean = String(text).trim();
-  if (!clean || clean.length > 5000) {
-    return res.status(400).json({ error: '转写文本为空或超过 5000 字。' });
+  if (!clean || clean.length > 1000) {
+    return res.status(400).json({ error: '转写文本为空或超过 1000 字。' });
+  }
+  // 服务端兜底：即使换用旧版回环代理，重复幻觉也不会被当成老师提问去触发大模型作答
+  if (isRepetitionLoop(clean)) {
+    return res.json({ ok: true, filtered: 'repetition-loop', room: roomOf(req) });
   }
   const room = roomOf(req);
   const { confidence = 'high', candidates = [], terms = [], avgLogprob, preciseUsed = false } = req.body || {};
@@ -302,6 +327,79 @@ app.get('/api/documents/:id/content', (req, res) => {
 app.delete('/api/documents/:id', (req, res) => {
   const ok = store.deleteDocument(req.params.id);
   res.status(ok ? 200 : 404).json({ ok });
+});
+
+/**
+ * 一键截屏识图：把截图（data URL）交给用户配置的多模态模型，一次调用直接出参考答案。
+ * 与 /api/chat 一样用 SSE 流式吐字；模型固定取 visionModel，未填则回落主模型，
+ * 其余用户设置（temperature / tokens / 提示词 / 材料量）完全沿用，不做精简。
+ */
+app.post('/api/vision', async (req, res) => {
+  const { image, note = '', documentIds = [] } = req.body || {};
+  const settings = store.getSettings();
+  const visionModel = String(settings.visionModel || '').trim() || settings.model;
+  if (store.isDemoMode(settings)) {
+    return res.status(400).json({
+      error: '截屏识图需要真实多模态 API：请在「模型设置」填写 API Key，并把「识图模型 ID」设为支持图片的模型（如 qwen-vl-max / gpt-4o / glm-4v）。',
+    });
+  }
+
+  let messages;
+  let context;
+  try {
+    context = selectContext({ documentIds, mode: 'qa', question: String(note || '').trim() || '截图中的题目与代码' });
+    messages = buildVisionMessages({
+      image,
+      note,
+      context,
+      systemPrompt: store.getEffectiveSystemPrompt(),
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const controller = new AbortController();
+  res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+
+  sse(res, 'meta', {
+    mode: 'screenshot',
+    modeLabel: VISION_MODE_LABEL,
+    model: visionModel,
+    demoMode: false,
+    documents: context.documents.map((d) => d.name),
+    excerpts: context.excerpts.map((e) => ({ docName: e.docName, location: e.location })),
+  });
+
+  try {
+    let full = '';
+    const answer = await streamChat({
+      messages,
+      // 多模态消息是 content 数组，不能带 response_format: json_object
+      settings: { ...settings, model: visionModel, jsonMode: false },
+      signal: controller.signal,
+      onDelta: (delta) => { full += delta; sse(res, 'delta', { content: delta }); },
+      retries: 1,
+    });
+    store.appendHistory({
+      mode: 'screenshot',
+      modeLabel: VISION_MODE_LABEL,
+      question: String(note || '').trim() || '屏幕截图中的题目 / 代码 / 白板',
+      answer,
+      model: visionModel,
+      demoMode: false,
+      sources: context.excerpts.map((e) => `${e.docName} · ${e.location}`),
+    });
+    sse(res, 'done', { chars: full.length });
+  } catch (err) {
+    if (!controller.signal.aborted) sse(res, 'error', { message: err.message || '识图生成失败' });
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
 });
 
 app.post('/api/chat', async (req, res) => {

@@ -8,6 +8,21 @@
   <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
 </head>
 <body>
+  <!-- 桌面悬浮窗控制条：仅在 start-window.bat 启动的 Electron 窗口中显示 -->
+  <div class="window-bar" id="windowBar" hidden>
+    <div class="window-drag" id="windowDrag" title="按住拖动窗口；拖动窗口边缘可任意缩放">
+      <span class="window-grip" aria-hidden="true">⋮⋮</span>
+      <b>Noetix-Orin 悬浮窗</b>
+      <span class="window-tip">按住此处拖动 · 拖边缘缩放 · 尺寸自动记忆</span>
+    </div>
+    <span class="win-room" id="windowRoom" title="当前窗口自己的房间码；本机回环代理命令会自动带同一个房间码，互不串台">房间 …</span>
+    <label class="win-toggle"><input type="checkbox" id="winAlwaysOnTop" checked /> 置顶</label>
+    <label class="win-toggle win-stealth"><input type="checkbox" id="winStealth" checked /> 录屏隐身</label>
+    <label class="win-opacity">透明度 <input type="range" id="winOpacity" min="30" max="100" step="1" value="96" /><span id="winOpacityVal">96%</span></label>
+    <button class="win-btn" id="winMinimize" title="最小化">—</button>
+    <button class="win-btn win-close" id="winClose" title="关闭窗口">×</button>
+  </div>
+
   <header class="topbar">
     <div class="brand">
       <div class="brand-mark" aria-hidden="true">
@@ -20,6 +35,7 @@
     </div>
     <div class="topbar-right">
       <span class="status-pill" id="statusPill"><span class="dot"></span><span id="statusText">初始化中…</span></span>
+      <button class="btn btn-primary" id="screenshotBtn" title="截取屏幕上的题目 / 代码 / 白板，交给多模态模型直接给答案（Alt+S）">一键截屏识图 · Alt+S</button>
       <button class="btn btn-ghost" id="shareLinkBtn">分享链接</button>
       <button class="btn btn-ghost" id="switchApiBtn" hidden>切换到真实 API</button>
       <button class="btn btn-primary" id="openSettingsBtn">模型设置</button>
@@ -109,16 +125,25 @@
           <div class="answer-title">
             <span class="badge" id="answerModeBadge">实时听辨</span>
             <span class="model-tag" id="answerModelTag">待生成</span>
-            <span class="stream-tag" id="streamTag" hidden>正在调用大模型…</span>
+            <span class="stream-tag" id="streamTag">正在调用大模型…</span>
           </div>
           <div class="answer-tools">
+            <button class="btn btn-ghost btn-sm" id="screenshotBtnInline" title="一键截屏识图（Alt+S）">截屏识图</button>
             <button class="btn btn-ghost btn-sm" id="focusModeBtn">专注模式</button>
-            <button class="btn btn-ghost btn-sm" id="stopBtn" hidden>停止生成</button>
+            <button class="btn btn-ghost btn-sm btn-stop" id="stopBtn" disabled title="中断大模型输出（Esc）">停止生成 · Esc</button>
             <button class="btn btn-ghost btn-sm" id="copyBtn">复制</button>
             <button class="btn btn-ghost btn-sm" id="clearAnswerBtn">清空</button>
           </div>
         </div>
         <div class="answer-question" id="answerQuestion" hidden></div>
+        <div class="capture-preview" id="capturePreview" hidden>
+          <img id="captureThumb" alt="本次截屏预览" />
+          <div class="capture-preview-text">
+            <b>本次截屏</b>
+            <span id="captureMeta">已交给多模态模型读图</span>
+            <button class="link-btn" id="clearCaptureBtn">移除预览</button>
+          </div>
+        </div>
         <div class="answer-body" id="answerBody">
           <div class="placeholder">
             <div class="placeholder-icon"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 2 8l10 5 10-5-10-5Z"/><path d="M6 10.5V16c0 2 2.7 3.5 6 3.5s6-1.5 6-3.5v-5.5"/><path d="M22 8v6"/></svg></div>
@@ -126,6 +151,7 @@
             <p>1. 左侧上传论文 / PPT / Word，让模型了解你的毕设内容</p>
             <p>2. 「模型设置」填入 API 地址、模型 ID 与 Key</p>
             <p>3. 启动本地 Whisper 回环代理，老师话音落下即自动转写并调用 API 作答</p>
+            <p>4. 老师展示题目 / 代码 / 白板时，按 Alt+S 或点「一键截屏识图」直接出参考答案</p>
           </div>
         </div>
         <div class="sources-bar" id="sourcesBar" hidden></div>
@@ -162,8 +188,8 @@
             <input type="text" id="model" placeholder="deepseek-chat" />
           </label>
           <label class="field">
-            <span class="field-label">识图 / 备用模型 ID（可选）</span>
-            <input type="text" id="visionModel" placeholder="qwen-vl-max / gpt-4o" />
+            <span class="field-label">识图模型 ID <span class="muted">（一键截屏识图用，需支持图片；留空则回落主模型）</span></span>
+            <input type="text" id="visionModel" placeholder="qwen-vl-max / gpt-4o / glm-4v" />
           </label>
           <label class="field full">
             <span class="field-label">API Key <span class="muted">（仅保存在本机 data/settings.json，不会随仓库上传）</span></span>
@@ -247,6 +273,7 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
+  <script src="/quality.js"></script>
   <script src="/listening.js"></script>
   <script src="/app.js"></script>
 </body>

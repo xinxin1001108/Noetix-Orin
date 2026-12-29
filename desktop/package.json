@@ -1,0 +1,13 @@
+{
+  "name": "noetix-orin-defense-window",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Noetix-Orin desktop floating window: draggable, resizable, always-on-top, opacity, remembered size and screen-capture stealth",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "38.7.0"
+  }
+}

@@ -149,6 +149,13 @@ async function run() {
     });
     assert.strictEqual(agent.data.online, true);
     assert.strictEqual((await readEvent('agent')).online, true);
+    const partial = await jsonFetch(`${base}/api/listening/partial`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '请说明你的创新' }),
+    });
+    assert.strictEqual(partial.data.ok, true);
+    assert.strictEqual((await readEvent('partial')).text, '请说明你的创新');
     const pushed = await jsonFetch(`${base}/api/listening/push`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -156,8 +163,24 @@ async function run() {
     });
     assert.strictEqual(pushed.data.ok, true);
     assert.strictEqual((await readEvent('transcript')).text, '请说明你的创新点');
+    // 重复幻觉：草稿不显示、final 不广播、绝不触发大模型作答
+    const loop = '卫生、'.repeat(20);
+    const badDraft = await jsonFetch(`${base}/api/listening/partial`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: loop }),
+    });
+    assert.strictEqual(badDraft.data.ok, true);
+    assert.strictEqual((await readEvent('partial')).text, '');
+    const badPush = await jsonFetch(`${base}/api/listening/push`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: loop, source: 'loopback-whisper', autoAnswer: true }),
+    });
+    assert.strictEqual(badPush.data.filtered, 'repetition-loop');
+    assert.strictEqual(badPush.data.clients, undefined);
     ac.abort();
-    console.log('[PASS] /api/listening/agent + events + push');
+    console.log('[PASS] /api/listening/agent + events + partial + push + 重复幻觉过滤');
 
     // 9. 无 ASR 密钥时的明确错误提示
     const asrForm = new FormData();
@@ -166,6 +189,25 @@ async function run() {
     assert.strictEqual(asr.status, 400);
     assert.ok(asr.data.error.includes('API Key'));
     console.log('[PASS] /api/audio/transcribe (missing key guard)');
+
+    // 10. 中断流式生成：客户端取消后服务仍正常，且不写入半截演练记录
+    const before = (await jsonFetch(`${base}/api/history`)).data.length;
+    const stopAc = new AbortController();
+    const chatRes = await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'qa', question: '中断测试', documentIds: [] }),
+      signal: stopAc.signal,
+    });
+    const chatReader = chatRes.body.getReader();
+    await chatReader.read();
+    stopAc.abort();
+    await chatReader.cancel().catch(() => {});
+    await new Promise((r) => setTimeout(r, 150));
+    const after = (await jsonFetch(`${base}/api/history`)).data.length;
+    assert.strictEqual(after, before, '中断后不应写入不完整的演练记录');
+    assert.strictEqual((await jsonFetch(`${base}/api/health`)).data.ok, true);
+    console.log('[PASS] 中断流式生成（客户端取消）');
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

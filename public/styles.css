@@ -240,17 +240,29 @@ button { cursor: pointer; }
 .answer-head {
   display: flex; align-items: center; justify-content: space-between;
   padding: 10px 16px; border-bottom: 1px solid var(--border);
+  min-height: 52px; /* 固定高度：控件常驻占位，生成开始/结束时不带动整页重排 */
 }
 .answer-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .badge { background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 5px; }
 .model-tag { font-size: 11px; color: var(--text-muted); }
-.stream-tag { font-size: 11px; color: var(--success); font-weight: 600; }
+/* 状态标签固定占位，只切可见性，避免工具栏宽度变化 */
+.stream-tag { font-size: 11px; color: var(--success); font-weight: 600; visibility: hidden; }
+body.generating .stream-tag { visibility: visible; }
 .answer-tools { display: flex; gap: 6px; }
+.btn-stop:disabled { opacity: .45; cursor: not-allowed; }
+body.generating .btn-stop {
+  background: #fff0f0; border-color: #ffc9c9; color: var(--danger); font-weight: 700;
+  opacity: 1; cursor: pointer;
+}
 .answer-body {
   flex: 1; overflow-y: auto; padding: 28px 44px 36px;
   font-size: 20px; line-height: 1.9; letter-spacing: .2px;
   background: linear-gradient(180deg, #fdfdff 0, #fff 120px);
+  overflow-anchor: none; /* 关掉滚动锚定，流式追加时不再自动抢滚动位置 */
 }
+/* 吐字阶段的纯文本容器：只追加文本节点，不重建 DOM */
+.stream-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.transcript-box textarea.partial-text { color: var(--text-muted); font-style: italic; }
 .answer-body p { margin: 12px 0; }
 .answer-body li { margin: 6px 0; }
 .answer-question {
@@ -390,3 +402,67 @@ body.focus-mode .placeholder { padding-top: 10vh; }
 @media (max-width: 780px) {
   body.focus-mode .answer-body { font-size: 20px; padding: 24px 20px 40px; }
 }
+
+/* ---------- 桌面悬浮窗控制条（仅 Electron 壳显示） ---------- */
+.window-bar {
+  height: 34px;
+  display: flex; align-items: center; gap: 12px;
+  padding: 0 10px 0 6px;
+  background: #eef2fd;
+  border-bottom: 1px solid var(--border-strong);
+  font-size: 12px; color: var(--text-muted);
+  user-select: none;
+}
+body.desktop-window .window-bar { position: sticky; top: 0; z-index: 30; }
+body.desktop-window .topbar { top: 34px; }
+.window-drag {
+  -webkit-app-region: drag;
+  display: flex; align-items: center; gap: 7px;
+  padding: 2px 10px 2px 6px;
+  flex: 1; min-width: 0; height: 100%;
+  cursor: move;
+}
+.window-drag b { color: var(--accent); font-weight: 700; white-space: nowrap; }
+.window-grip { letter-spacing: -3px; font-size: 15px; color: var(--border-strong); }
+.window-tip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.window-bar label, .window-bar button, .window-bar input { -webkit-app-region: no-drag; }
+.win-room {
+  white-space: nowrap; font-size: 12px; font-weight: 600;
+  color: var(--accent); background: var(--accent-soft);
+  border: 1px solid var(--border-strong); border-radius: 5px;
+  padding: 2px 7px; -webkit-app-region: no-drag;
+}
+.win-toggle { display: flex; align-items: center; gap: 4px; white-space: nowrap; cursor: pointer; }
+.win-toggle input { margin: 0; cursor: pointer; }
+.win-stealth { color: var(--success); font-weight: 600; }
+body.stealth-off .win-stealth { color: var(--warning); }
+body.stealth-off .window-bar { background: #fff6e8; }
+.win-opacity { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.win-opacity input[type="range"] { width: 82px; height: 14px; cursor: pointer; }
+#winOpacityVal { min-width: 32px; text-align: right; }
+.win-btn {
+  width: 22px; height: 22px; line-height: 1; padding: 0;
+  border: 1px solid var(--border-strong); border-radius: 5px;
+  background: var(--surface); color: var(--text-muted); font-size: 13px;
+}
+.win-btn:hover { background: var(--accent-soft); color: var(--accent); }
+.win-close:hover { background: #fff0f0; color: var(--danger); border-color: #ffc9c9; }
+body.desktop-window.focus-mode .layout { height: calc(100vh - 68px - 34px); }
+
+/* ---------- 一键截屏识图 ---------- */
+.capture-preview {
+  display: flex; align-items: center; gap: 14px;
+  margin: 12px 20px 0; padding: 9px 12px;
+  border: 1px dashed var(--border-strong); border-radius: 10px;
+  background: var(--surface-soft);
+}
+.capture-preview img {
+  max-width: 190px; max-height: 92px;
+  border: 1px solid var(--border); border-radius: 6px;
+  object-fit: contain; background: #fff;
+}
+.capture-preview-text { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--text-muted); }
+.capture-preview-text b { font-size: 13px; color: var(--text); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+/* 浏览器版抓帧瞬间隐藏页面自身，避免把工具界面截进题目图里 */
+body.capture-hide { visibility: hidden; }
