@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('desktopAPI', {
   setAlwaysOnTop: (value) => ipcRenderer.invoke('window:set-always-on-top', value),
   setOpacity: (value) => ipcRenderer.invoke('window:set-opacity', value),
   setStealth: (value) => ipcRenderer.invoke('window:set-stealth', value),
+  setRoom: (value) => ipcRenderer.invoke('window:set-room', value),
   minimize: () => ipcRenderer.invoke('window:minimize'),
   close: () => ipcRenderer.invoke('window:close'),
   onCaptureShortcut: (callback) => ipcRenderer.on('shortcut:capture', () => callback()),

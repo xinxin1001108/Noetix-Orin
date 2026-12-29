@@ -11,43 +11,26 @@
 const { app, BrowserWindow, ipcMain, desktopCapturer, globalShortcut, screen, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
+const { normalizeRoom, readConf, resolveTargetUrl } = require('../lib/room-url');
 
 const ROOT = path.resolve(__dirname, '..');
 const STATE_FILE = path.join(__dirname, 'window-state.json');
-const DEFAULT_URL = 'https://thesis-defense-listen.app.workbuddy.host/?sharecode=5XDZZRLWKC';
 
 const DEFAULT_STATE = {
   bounds: { width: 1180, height: 820 },
   opacity: 0.96,
   alwaysOnTop: true,
   stealth: true,
+  room: '',
 };
 
-function readConf() {
-  const out = {};
-  for (const file of [path.join(ROOT, 'proxy.conf'), path.join(__dirname, 'window.conf')]) {
-    try {
-      if (!fs.existsSync(file)) continue;
-      for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
-        const m = /^\s*([a-zA-Z_-]+)\s*=\s*(.+?)\s*$/.exec(line);
-        if (m) out[m[1].toLowerCase()] = m[2];
-      }
-    } catch (_) { /* 配置文件损坏时回落到默认地址 */ }
-  }
-  return out;
-}
-
-function targetUrl() {
-  const conf = readConf();
-  const raw = process.env.DEFENSE_WINDOW_URL || conf.url || DEFAULT_URL;
-  try {
-    const u = new URL(raw);
-    // 与本机 Whisper 回环代理保持一致：房间码一致才能收到转写推送
-    if (conf.room && !u.searchParams.has('room')) u.searchParams.set('room', conf.room);
-    return u.toString();
-  } catch (_) {
-    return DEFAULT_URL;
-  }
+/**
+ * 每个窗口 / 每个用户用自己的房间码：显式 --room 参数 > 窗口记忆 > 链接自带 > 本机 proxy.conf。
+ * proxy.conf 不随仓库分发，绝不能把某一台机器的房间码当成所有人的默认值。
+ */
+function windowTarget() {
+  const conf = readConf([path.join(ROOT, 'proxy.conf'), path.join(__dirname, 'window.conf')]);
+  return resolveTargetUrl({ env: process.env, conf, savedRoom: state.room });
 }
 
 function loadState() {
@@ -70,6 +53,7 @@ function loadState() {
   state.opacity = Math.max(0.3, Math.min(1, Number(state.opacity) || 0.96));
   state.alwaysOnTop = state.alwaysOnTop !== false;
   state.stealth = state.stealth !== false;
+  state.room = normalizeRoom(state.room);
   return state;
 }
 
@@ -135,7 +119,9 @@ function createWindow() {
   win.setOpacity(state.opacity);
   win.setAlwaysOnTop(state.alwaysOnTop, 'screen-saver');
   win.setContentProtection(state.stealth);
-  win.loadURL(targetUrl());
+  const target = windowTarget();
+  state.room = target.room;
+  win.loadURL(target.url);
 
   win.on('resized', persist);
   win.on('moved', persist);
@@ -154,8 +140,15 @@ ipcMain.handle('window:get-state', () => ({
   opacity: state.opacity,
   alwaysOnTop: state.alwaysOnTop,
   stealth: state.stealth,
+  room: state.room,
   bounds: win.getBounds(),
 }));
+/** 前端解析出的房间码回写主进程，保证重启后与「本机代理命令」始终同一个房间。 */
+ipcMain.handle('window:set-room', (_e, value) => {
+  state.room = normalizeRoom(value);
+  persist();
+  return state.room;
+});
 ipcMain.handle('window:set-always-on-top', (_e, value) => {
   state.alwaysOnTop = Boolean(value);
   win.setAlwaysOnTop(state.alwaysOnTop, 'screen-saver');

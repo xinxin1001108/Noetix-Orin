@@ -414,6 +414,12 @@ body.desktop-window .topbar { top: 34px; }
 .window-grip { letter-spacing: -3px; font-size: 15px; color: var(--border-strong); }
 .window-tip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .window-bar label, .window-bar button, .window-bar input { -webkit-app-region: no-drag; }
+.win-room {
+  white-space: nowrap; font-size: 12px; font-weight: 600;
+  color: var(--accent); background: var(--accent-soft);
+  border: 1px solid var(--border-strong); border-radius: 5px;
+  padding: 2px 7px; -webkit-app-region: no-drag;
+}
 .win-toggle { display: flex; align-items: center; gap: 4px; white-space: nowrap; cursor: pointer; }
 .win-toggle input { margin: 0; cursor: pointer; }
 .win-stealth { color: var(--success); font-weight: 600; }

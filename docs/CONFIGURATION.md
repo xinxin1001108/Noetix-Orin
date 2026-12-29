@@ -243,7 +243,23 @@ ollama serve
 
 ### 4.2 桌面悬浮窗与录屏隐身
 
-双击项目根目录 **`start-window.bat`**（首次自动安装 Electron，走 `npmmirror` 国内镜像；需 Node.js ≥ 18）。窗口默认打开 `proxy.conf` 里的 `url`，并自动带上 `room`，与本机回环代理保持同房间。
+双击项目根目录 **`start-window.bat`**（Electron 已装好时直接调用 `electron.exe`，**不需要 PATH 里有 `npm`**；仅首次自动安装 Electron 走 `npmmirror` 国内镜像、需 Node.js ≥ 18）。窗口默认打开 `proxy.conf` 里的 `url` 或内置在线地址。
+
+#### 每个用户各自的房间码
+
+房间码按以下优先级确定，**绝不使用某个写死的全局房间码**：
+
+| 优先级 | 来源 | 典型场景 |
+|---|---|---|
+| 1 | `--room abc123` 启动参数 | 加入同学 / 评委分享的房间，或从页面复制的房间码 |
+| 2 | `desktop/window-state.json` 的 `room` | 窗口上次用的房间，重启后保持一致 |
+| 3 | 链接自带 `?room=` | 用 `desktop/window.conf` / 环境变量指定带房间的地址 |
+| 4 | 本机 `proxy.conf` 的 `room` | 本机已有配置（该文件不随仓库分发） |
+| 5 | 前端随机生成 | 全新用户，房间码写入浏览器本地并回写窗口 |
+
+房间码显示在控制条「房间 xxxxx」标签，页面自动生成的回环代理命令带同一个 `--room`，因此三者房间一致、互不串台。录屏隐身与截屏识图是窗口本机能力，**与房间码无关**，任意房间的用户都可使用。
+
+启动参数示例：`start-window.bat --room abc123`（CMD 与 PowerShell 均可；`--url "https://...?sharecode=..."` 可同时换地址）。
 
 | 项目 | 说明 |
 |---|---|
@@ -303,6 +319,8 @@ ollama serve
 | `can't open file 'tools/loopback_whisper.py': No such file or directory` | 当前目录不是项目根目录；先 `cd /d` 到项目目录，或直接用 `start-loopback.bat` |
 | `无法将 start-loopback.bat 项识别为 cmdlet` / `CommandNotFoundException` | PowerShell 默认不从当前目录加载命令；写成 `.\start-loopback.bat`（CMD 也兼容） |
 | `error: argument --url: expected one argument` | 旧版启动脚本把命名参数误当位置参数；更新 `start-loopback.bat`，或直接双击使用 `proxy.conf` |
+| 双击 `start-window.bat` 报 `'npm' 不是内部或外部命令` | 旧版脚本用 `npm start`，而普通 CMD 的 PATH 里没有 Node；更新到最新版脚本，它直接调用 `electron.exe`，不依赖 `npm` 在 PATH 中（仅首次安装 Electron 需要 Node.js ≥ 18） |
+| 悬浮窗房间码与页面 / 代理不一致 | 用 `start-window.bat --room <页面显示的房间码>` 启动，或删掉 `desktop/window-state.json` 让窗口重新跟随页面；控制条会显示当前房间码 |
 | 脚本能启动但一直卡在下载模型 | 运行目录缺少 `models/`（如发布副本 `Noetix-Orin-Online`）；改到项目根目录运行，或设 `HF_ENDPOINT=https://hf-mirror.com` |
 | 两个代理窗口同时采集、回答重复触发 | 同一台机器只保留一个代理进程，切换目标前先关掉旧窗口 |
 | 线上代理推送返回 403「链接不完整」 | `--url` 少了 `sharecode`；从页面点「复制启动命令」重新获取，代理会把该凭据附加到每个 API 请求 |

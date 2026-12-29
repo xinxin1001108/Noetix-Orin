@@ -802,6 +802,10 @@ async function initWindowBar() {
   if (!desktop) return;
   $('windowBar').hidden = false;
   document.body.classList.add('desktop-window');
+  // 每个窗口自己决定房间码：回写主进程，重启后与页面生成的代理命令始终是同一个房间
+  try { await desktop.setRoom(ROOM); } catch (_) { /* 老版本壳没有该接口 */ }
+  const roomTag = $('windowRoom');
+  if (roomTag) roomTag.textContent = ROOM ? `房间 ${ROOM}` : '默认房间';
   let st = {};
   try { st = await desktop.getState() || {}; } catch (_) { /* 用默认值 */ }
   const opacity = Math.round((Number(st.opacity) || 0.96) * 100);
