@@ -125,12 +125,12 @@
           <div class="answer-title">
             <span class="badge" id="answerModeBadge">实时听辨</span>
             <span class="model-tag" id="answerModelTag">待生成</span>
-            <span class="stream-tag" id="streamTag" hidden>正在调用大模型…</span>
+            <span class="stream-tag" id="streamTag">正在调用大模型…</span>
           </div>
           <div class="answer-tools">
             <button class="btn btn-ghost btn-sm" id="screenshotBtnInline" title="一键截屏识图（Alt+S）">截屏识图</button>
             <button class="btn btn-ghost btn-sm" id="focusModeBtn">专注模式</button>
-            <button class="btn btn-ghost btn-sm" id="stopBtn" hidden>停止生成</button>
+            <button class="btn btn-ghost btn-sm btn-stop" id="stopBtn" disabled title="中断大模型输出（Esc）">停止生成 · Esc</button>
             <button class="btn btn-ghost btn-sm" id="copyBtn">复制</button>
             <button class="btn btn-ghost btn-sm" id="clearAnswerBtn">清空</button>
           </div>

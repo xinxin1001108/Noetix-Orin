@@ -41,6 +41,7 @@ const state = {
   listener: null,
   lastAsr: null,
   capturing: false,
+  partialText: '',
 };
 
 function toast(message, isError = false) {
@@ -302,13 +303,90 @@ async function consumeSSE(res, handlers = {}) {
   }
 }
 
+/**
+ * 流式渲染器：吐字阶段只做「文本节点增量追加」，不重建 DOM、不反复解析 Markdown。
+ * 旧实现每个 delta 都 innerHTML = renderMarkdown(full) 并强制滚到底、结束时又跳回顶部，
+ * 高频重排 + 滚动位置来回跳，就是页面「抽搐」的根源。
+ */
+const streamView = {
+  active: false,
+  node: null,
+  pending: '',
+  raf: 0,
+  text: '',
+  follow: true,
+  stopped: false,
+};
+// 每次生成分配一个序号：老师连续提问时，旧请求的收尾逻辑不能改动新请求的 UI 状态
+let generationSeq = 0;
+
 function setGenerating(flag) {
   state.generating = flag;
-  $('stopBtn').hidden = !flag;
-  $('streamTag').hidden = !flag;
+  document.body.classList.toggle('generating', flag);
+  $('stopBtn').disabled = !flag;
+}
+
+function beginStream(modelLabel) {
+  if (streamView.raf) { cancelAnimationFrame(streamView.raf); streamView.raf = 0; }
+  streamView.active = true;
+  streamView.stopped = false;
+  streamView.text = '';
+  streamView.pending = '';
+  streamView.follow = true;
+  const body = $('answerBody');
+  body.innerHTML = '<div class="stream-text" id="streamText"></div>';
+  streamView.node = $('streamText');
+  body.scrollTop = 0;
+  if (modelLabel) $('answerModelTag').textContent = modelLabel;
+}
+
+/** 按帧合批追加，一帧最多一次 DOM 变更；用户手动上滚后不再自动跟随。 */
+function appendStream(text) {
+  if (!streamView.active || !text) return;
+  streamView.text += text;
+  streamView.pending += String(text);
+  if (streamView.raf) return;
+  streamView.raf = requestAnimationFrame(() => {
+    streamView.raf = 0;
+    if (!streamView.active || !streamView.pending || !streamView.node) return;
+    const chunk = streamView.pending;
+    streamView.pending = '';
+    streamView.node.appendChild(document.createTextNode(chunk));
+    if (streamView.follow) {
+      const body = $('answerBody');
+      body.scrollTop = body.scrollHeight;
+    }
+  });
+}
+
+/** 收尾：一次完整 Markdown 渲染，并保持当前阅读位置（不再跳回顶部）。 */
+function finishStream() {
+  if (!streamView.active) return '';
+  if (streamView.raf) { cancelAnimationFrame(streamView.raf); streamView.raf = 0; }
+  if (streamView.pending && streamView.node) {
+    streamView.node.appendChild(document.createTextNode(streamView.pending));
+    streamView.pending = '';
+  }
+  streamView.active = false;
+  const text = streamView.text;
+  const body = $('answerBody');
+  const top = body.scrollTop;
+  if (text) body.innerHTML = renderMarkdown(text);
+  body.scrollTop = top;
+  streamView.node = null;
+  state.lastAnswerText = text;
+  return text;
+}
+
+function stopGeneration() {
+  if (!state.generating) return;
+  streamView.stopped = true;
+  state.abortController?.abort();
+  toast('已停止生成，保留当前已输出内容');
 }
 
 function setAnswerText(text, modelLabel) {
+  if (streamView.active) finishStream();
   if (modelLabel) $('answerModelTag').textContent = modelLabel;
   $('answerBody').innerHTML = text ? renderMarkdown(text) : '<div class="placeholder">已清空回答。</div>';
 }
@@ -347,12 +425,13 @@ async function generate(question) {
     state.abortController?.abort();
   }
   const controller = new AbortController();
+  const myId = ++generationSeq;
   state.abortController = controller;
   setGenerating(true);
   $('answerModeBadge').textContent = '实时听辨';
   $('answerQuestion').hidden = !q;
   $('answerQuestion').textContent = q ? `老师提问：${q}` : '';
-  setAnswerText('', '连接中…');
+  beginStream('连接中…');
   renderSources([]);
   let full = '';
   try {
@@ -374,27 +453,25 @@ async function generate(question) {
       },
       delta: (payload) => {
         full += payload.content || '';
-        setAnswerText(full);
-        $('answerBody').scrollTop = $('answerBody').scrollHeight;
+        appendStream(payload.content || '');
       },
       error: (payload) => {
         toast(payload.message || '生成失败', true);
         if (!full) setAnswerText(`> 生成失败：${payload.message}`, '');
       },
     });
-    if (full) {
-      state.lastAnswerText = full;
-      $('answerBody').scrollTop = 0;
-      if ($('speakAnswerToggle').checked) speakText(full);
-    }
   } catch (err) {
     if (err.name !== 'AbortError') {
       toast(err.message, true);
       if (!full) setAnswerText(`> 请求失败：${err.message}`, '');
     }
   } finally {
-    setGenerating(false);
-    state.abortController = null;
+    if (myId === generationSeq) {
+      finishStream();
+      if (full && $('speakAnswerToggle').checked && !streamView.stopped) speakText(full);
+      setGenerating(false);
+      state.abortController = null;
+    }
   }
 }
 
@@ -524,8 +601,28 @@ function renderTranscriptHistory() {
   ).join('');
 }
 
+function clearPartialUI() {
+  state.partialText = '';
+  $('transcriptInput').classList.remove('partial-text');
+}
+
+/** 说话过程中的草稿文字：即时显示，但绝不触发大模型作答。 */
+function showPartialTranscript(text) {
+  if (state.paused || !state.listening) return;
+  const clean = String(text || '').trim();
+  state.partialText = clean;
+  setListenStatus(clean ? `正在听：${clean.slice(-42)}` : '正在聆听老师说话…', 'live');
+  const input = $('transcriptInput');
+  // 用户正在手动改转写文本时不覆盖，避免光标跳动
+  if (document.activeElement !== input) {
+    input.value = clean;
+    input.classList.toggle('partial-text', Boolean(clean));
+  }
+}
+
 function onTranscript(text, source, meta = null) {
   if (state.paused) return;
+  clearPartialUI();
   const label = { browser: '浏览器识别', api: 'API 转写', file: '音频文件', loopback: '回环代理', 'loopback-whisper': '本地 Whisper' }[source] || '转写';
   const low = meta?.confidence === 'low';
   state.lastAsr = low ? {
@@ -592,6 +689,7 @@ function initListening() {
     onStatus: (text) => setListenStatus(text, 'live'),
     onLevel: renderLevel,
     onTranscript,
+    onPartial: showPartialTranscript,
     room: ROOM,
     accessToken: ACCESS_TOKEN,
     onError: (err) => {
@@ -628,6 +726,7 @@ function toggleListening() {
     state.listener.stop();
     state.listening = false;
     state.paused = false;
+    clearPartialUI();
     $('listenStartBtn').textContent = state.listenSource === 'loopback' ? '开始听辨' : '开始监听老师说话';
     $('listenStartBtn').className = 'btn btn-primary';
     syncPauseUI();
@@ -655,6 +754,7 @@ function togglePause() {
   if (!state.listening) return;
   state.paused = !state.paused;
   state.listener.setPaused(state.paused);
+  if (state.paused) clearPartialUI();
   syncPauseUI();
   setListenStatus(state.paused ? '已暂停听辨：不再接收提问，也不会生成回答' : '已继续听辨，等待老师说话…', state.paused ? '' : 'live');
 }
@@ -721,12 +821,13 @@ async function generateFromScreenshot(image) {
   const note = $('transcriptInput').value.trim().slice(0, 500);
   if (state.generating) state.abortController?.abort();
   const controller = new AbortController();
+  const myId = ++generationSeq;
   state.abortController = controller;
   setGenerating(true);
   $('answerModeBadge').textContent = '截屏识图';
   $('answerQuestion').hidden = true;
   renderCapturePreview(image);
-  setAnswerText('', '读图中…');
+  beginStream('读图中…');
   renderSources([]);
   let full = '';
   try {
@@ -748,27 +849,25 @@ async function generateFromScreenshot(image) {
       },
       delta: (payload) => {
         full += payload.content || '';
-        setAnswerText(full);
-        $('answerBody').scrollTop = $('answerBody').scrollHeight;
+        appendStream(payload.content || '');
       },
       error: (payload) => {
         toast(payload.message || '识图失败', true);
         if (!full) setAnswerText(`> 识图失败：${payload.message}`, '');
       },
     });
-    if (full) {
-      state.lastAnswerText = full;
-      $('answerBody').scrollTop = 0;
-      if ($('speakAnswerToggle').checked) speakText(full);
-    }
   } catch (err) {
     if (err.name !== 'AbortError') {
       toast(err.message, true);
       if (!full) setAnswerText(`> 请求失败：${err.message}`, '');
     }
   } finally {
-    setGenerating(false);
-    state.abortController = null;
+    if (myId === generationSeq) {
+      finishStream();
+      if (full && $('speakAnswerToggle').checked && !streamView.stopped) speakText(full);
+      setGenerating(false);
+      state.abortController = null;
+    }
   }
 }
 
@@ -883,12 +982,19 @@ function bindEvents() {
     toast('已复制到剪贴板');
   });
   $('clearAnswerBtn').addEventListener('click', () => {
-    $('answerBody').innerHTML = '<div class="placeholder">已清空回答。</div>';
+    if (state.generating) state.abortController?.abort();
+    setAnswerText('');
     $('answerQuestion').hidden = true;
     $('answerModelTag').textContent = '待生成';
     renderSources([]);
   });
-  $('stopBtn').addEventListener('click', () => { state.abortController?.abort(); toast('已停止生成'); });
+  $('stopBtn').addEventListener('click', stopGeneration);
+  // 用户手动往上翻时暂停自动跟随，回到底部再恢复；不再强制每帧抢滚动位置
+  $('answerBody').addEventListener('scroll', () => {
+    if (!streamView.active) return;
+    const b = $('answerBody');
+    streamView.follow = b.scrollHeight - b.scrollTop - b.clientHeight < 60;
+  }, { passive: true });
 
   $('openSettingsBtn').addEventListener('click', openSettings);
   $('closeSettingsBtn').addEventListener('click', () => { $('settingsModal').hidden = true; });
@@ -957,6 +1063,12 @@ function bindEvents() {
     $('captureThumb').removeAttribute('src');
   });
   document.addEventListener('keydown', (e) => {
+    // Esc 优先中断大模型输出；没有生成中任务时才用于退出专注模式
+    if (e.key === 'Escape' && state.generating) {
+      e.preventDefault();
+      stopGeneration();
+      return;
+    }
     if (e.key === 'Escape' && document.body.classList.contains('focus-mode') && $('settingsModal').hidden) {
       toggleFocusMode(false);
     }

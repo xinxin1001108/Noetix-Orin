@@ -207,6 +207,22 @@ app.get('/api/listening/events', (req, res) => {
   });
 });
 
+/**
+ * 说话过程中的「草稿转写」：只更新页面上的识别中文字，不触发大模型作答。
+ * 让用户在老师开口时就能看到识别结果，而不是等整句断句后才第一次出字。
+ */
+app.post('/api/listening/partial', (req, res) => {
+  if (LOOPBACK_TOKEN && String(req.headers['x-loopback-token'] || '') !== LOOPBACK_TOKEN) {
+    return res.status(401).json({ error: '回环代理令牌不匹配。' });
+  }
+  const clean = String(req.body?.text || '').trim().slice(0, 500);
+  const room = roomOf(req);
+  const payload = { text: clean, at: new Date().toISOString() };
+  let clients = broadcastListening('partial', payload, room);
+  if (room) clients += broadcastListening('partial', payload, '');
+  res.json({ ok: true, clients, room });
+});
+
 app.post('/api/listening/push', (req, res) => {
   if (LOOPBACK_TOKEN && String(req.headers['x-loopback-token'] || '') !== LOOPBACK_TOKEN) {
     return res.status(401).json({ error: '回环代理令牌不匹配。' });
