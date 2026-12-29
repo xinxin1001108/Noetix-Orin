@@ -51,6 +51,23 @@
     return out;
   }
 
+  // AudioContext 不一定接受 16 kHz 请求，Windows/Chrome 通常仍会返回 48 kHz。
+  // 如果直接把 48 kHz 样本写成 16 kHz WAV，语音会变成慢速低音，Whisper 几乎无法识别。
+  function resampleTo16k(input, inputRate) {
+    if (!inputRate || inputRate === SAMPLE_RATE) return input;
+    const ratio = inputRate / SAMPLE_RATE;
+    const outputLength = Math.max(1, Math.round(input.length / ratio));
+    const output = new Float32Array(outputLength);
+    for (let i = 0; i < outputLength; i++) {
+      const position = i * ratio;
+      const left = Math.floor(position);
+      const right = Math.min(left + 1, input.length - 1);
+      const fraction = position - left;
+      output[i] = input[left] * (1 - fraction) + input[right] * fraction;
+    }
+    return output;
+  }
+
   function frameRms(bytes) {
     let sum = 0;
     const count = bytes.length / 2;
@@ -161,7 +178,10 @@
       this.segmenter = null;
       this.recognition = null;
       this.speechBuffer = '';
+      this.interimBuffer = '';
       this.settleTimer = null;
+      this.restartTimer = null;
+      this.shouldRestartRecognition = false;
       this.loopbackEs = null;
       this.inFlight = 0;
     }
@@ -184,6 +204,7 @@
     clearPending() {
       clearTimeout(this.settleTimer);
       this.speechBuffer = '';
+      this.interimBuffer = '';
       if (this.segmenter) this.segmenter.reset();
     }
 
@@ -193,26 +214,35 @@
 
     async start() {
       if (this.running) return;
-      if (this.engine === 'browser') {
-        if (!this.isSpeechSupported()) {
-          throw new Error('当前浏览器不支持实时语音识别，请使用 Chrome / Edge，或切换到「API 转写」。');
-        }
-        if (this.source !== 'mic') {
-          throw new Error('浏览器实时识别只支持麦克风输入；会议标签页或系统声音请切换到「API 转写」。');
-        }
-        await this.startBrowserSpeech();
-      } else {
-        if (this.source === 'file') throw new Error('音频文件模式请直接选择文件上传，无需启动监听。');
-        await this.startApiTranscription();
+      if (this.engine === 'browser' && !this.isSpeechSupported()) {
+        throw new Error('当前浏览器不支持实时语音识别，请使用 Chrome / Edge，或切换到「API 转写」。');
       }
+      if (this.engine === 'browser' && this.source !== 'mic') {
+        throw new Error('浏览器实时识别只支持麦克风输入；会议标签页或系统声音请切换到「API 转写」。');
+      }
+      if (this.engine !== 'browser' && this.source === 'file') {
+        throw new Error('音频文件模式请直接选择文件上传，无需启动监听。');
+      }
+      // 先设置运行状态，避免 SpeechRecognition 在 start() 后立即触发 onend 时不重启。
       this.running = true;
+      if (this.engine === 'browser') {
+        try { await this.startBrowserSpeech(); } catch (err) { this.running = false; throw err; }
+      } else {
+        try { await this.startApiTranscription(); } catch (err) { this.running = false; throw err; }
+      }
       this.active = true;
       this.paused = false;
     }
 
     async startBrowserSpeech() {
       const SpeechRecognition = global.SpeechRecognition || global.webkitSpeechRecognition;
-      this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      this.shouldRestartRecognition = true;
+      this.stream = await navigator.mediaDevices.getUserMedia({ audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      } });
       this.startMeter(this.stream);
 
       const rec = new SpeechRecognition();
@@ -221,6 +251,7 @@
       rec.interimResults = true;
       this.recognition = rec;
       this.speechBuffer = '';
+      this.interimBuffer = '';
 
       rec.onresult = (event) => {
         if (!this.active || this.paused) return;
@@ -230,12 +261,15 @@
           if (event.results[i].isFinal) this.speechBuffer += part;
           else interim += part;
         }
+        this.interimBuffer = interim;
         const combined = `${this.speechBuffer}${interim}`.trim();
         this.onStatus(combined ? `听到：${combined.slice(-40)}` : '正在聆听老师说话…');
         clearTimeout(this.settleTimer);
         this.settleTimer = setTimeout(() => {
-          const text = this.speechBuffer.trim();
+          // 某些 Chrome 版本只给 interim 结果，不能因为 final 为空而丢掉整句话。
+          const text = `${this.speechBuffer}${this.interimBuffer}`.trim();
           this.speechBuffer = '';
+          this.interimBuffer = '';
           if (text) this.submitText(text, 'browser');
           else this.onStatus('正在聆听老师说话…');
         }, SETTLE_MS);
@@ -245,8 +279,12 @@
         this.onError(new Error(`浏览器语音识别出错：${e.error}`));
       };
       rec.onend = () => {
-        if (!this.running) return;
-        try { rec.start(); } catch (_) { /* 重启间隔内忽略 */ }
+        if (!this.running || !this.shouldRestartRecognition) return;
+        clearTimeout(this.restartTimer);
+        this.restartTimer = setTimeout(() => {
+          if (!this.running || !this.shouldRestartRecognition) return;
+          try { rec.start(); } catch (_) { /* 浏览器正在重启时忽略 */ }
+        }, 250);
       };
       rec.start();
       this.onStatus('正在聆听老师说话（浏览器实时识别）…');
@@ -255,7 +293,12 @@
     async startApiTranscription() {
       let stream;
       if (this.source === 'mic') {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+        stream = await navigator.mediaDevices.getUserMedia({ audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        } });
       } else if (this.source === 'tab') {
         if (!navigator.mediaDevices?.getDisplayMedia) {
           throw new Error('当前浏览器不支持共享标签页音频，请使用 Chrome / Edge，或改用麦克风 / Windows 回环代理。');
@@ -277,13 +320,15 @@
       const AudioCtx = global.AudioContext || global.webkitAudioContext;
       this.audioCtx = new AudioCtx({ sampleRate: SAMPLE_RATE });
       await this.audioCtx.resume();
+      const inputSampleRate = this.audioCtx.sampleRate;
       const src = this.audioCtx.createMediaStreamSource(stream);
       const processor = this.audioCtx.createScriptProcessor(1024, 1, 1);
       this.processor = processor;
       this.segmenter = new PcmSegmenter((pcm) => this.sendPcmToAsr(pcm));
       processor.onaudioprocess = (e) => {
         if (!this.active || this.paused) return;
-        const pcm = floatToPcm16(e.inputBuffer.getChannelData(0));
+        const samples = resampleTo16k(e.inputBuffer.getChannelData(0), inputSampleRate);
+        const pcm = floatToPcm16(samples);
         const bytes = new Uint8Array(pcm.buffer);
         this.segmenter.add(bytes);
         this.onLevel(frameRms(bytes));
@@ -384,6 +429,8 @@
       this.running = false;
       this.active = false;
       this.paused = false;
+      this.shouldRestartRecognition = false;
+      clearTimeout(this.restartTimer);
       clearTimeout(this.settleTimer);
       if (this._meterRaf) cancelAnimationFrame(this._meterRaf);
       if (this.recognition) {

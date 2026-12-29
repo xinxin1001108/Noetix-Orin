@@ -61,8 +61,8 @@ MODELS_DIR = os.path.join(PROJECT_ROOT, "models")
 
 
 def default_model():
-    """优先使用本地预下载的离线模型；实时听辨默认 base（速度约为 small 的 3 倍）。"""
-    for name in ("faster-whisper-base", "faster-whisper-small", "faster-whisper-tiny"):
+    """优先使用本地 small 提高中文答辩识别率，再回退到 base/tiny。"""
+    for name in ("faster-whisper-small", "faster-whisper-base", "faster-whisper-tiny"):
         path = os.path.join(MODELS_DIR, name)
         if os.path.isfile(os.path.join(path, "model.bin")):
             return path
@@ -286,7 +286,8 @@ class LoopbackWhisperAgent:
             language="zh",
             beam_size=beam_size or self.beam_size,
             temperature=0,
-            vad_filter=False,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 300, "speech_pad_ms": 180},
             initial_prompt=self.vocabulary or None,
             condition_on_previous_text=False,
         )
@@ -441,6 +442,11 @@ class LoopbackWhisperAgent:
                         segmenter.tick()
                         continue
                     mono = np.mean(data, axis=1) if data.ndim > 1 else data
+                    # 不同电脑的扬声器回路音量差异很大。对低音量语音做温和自动增益，
+                    # 防止固定 RMS 阈值把整句话当成静音；限制最大增益避免放大底噪。
+                    rms = float(np.sqrt(np.mean(np.square(mono)))) if len(mono) else 0.0
+                    if rms > RMS_THRESHOLD / 3 and rms < 0.08:
+                        mono = mono * min(6.0, 0.08 / max(rms, 1e-6))
                     pcm16 = (np.clip(mono, -1.0, 1.0) * 32767).astype("<i2")
                     segmenter.add(pcm16.tobytes())
                     segmenter.tick()
@@ -473,7 +479,7 @@ def main():
     parser.add_argument("--confidence-threshold", type=float, default=LOW_LOGPROB, help=f"平均 logprob 低于此值判为模糊发音（默认 {LOW_LOGPROB}）")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--compute-type", default="int8", help="int8 / int8_float16 / float16 / float32")
-    parser.add_argument("--beam-size", type=int, default=1, help="解码束宽，实时场景用 1（贪婪解码，最快）；复核时自动用 5")
+    parser.add_argument("--beam-size", type=int, default=3, help="解码束宽，默认 3 兼顾中文准确率与速度；复核时自动用 5")
     parser.add_argument("--cpu-threads", type=int, default=4, help="CPU 推理线程数（默认 4，过高反而变慢）")
     parser.add_argument("--token", default="", help="可选：DEFENSE_ACCESS_TOKEN / DEFENSE_LOOPBACK_TOKEN 校验令牌")
     parser.add_argument("--room", default=os.environ.get("DEFENSE_ROOM", ""), help="房间码：线上多人使用时只把转写推给同一房间的浏览器")

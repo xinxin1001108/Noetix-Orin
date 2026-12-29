@@ -31,7 +31,8 @@ const state = {
   abortController: null,
   lastSources: [],
   lastAnswerText: '',
-  listenSource: 'loopback',
+  // 默认直接使用浏览器麦克风，打开页面即可开始识别；扬声器回路仍可手动切换。
+  listenSource: 'mic',
   listenEngine: 'browser',
   transcriptHistory: [],
   listening: false,
