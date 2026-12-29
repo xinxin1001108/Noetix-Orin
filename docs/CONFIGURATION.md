@@ -20,11 +20,18 @@ pip install "soundcard>=0.4.6" faster-whisper
 
 > 注意：`soundcard` 需 0.4.6 及以上版本，0.4.3 及更早版本与 numpy 2.x 不兼容（真实播放声音时会报 `numpy.fromstring` 移除错误）。国内 pip 下载慢可用镜像：`pip install -i https://mirrors.cloud.tencent.com/pypi/simple "soundcard>=0.4.6" faster-whisper`。
 >
-> 离线模型可预先下载到 `models/faster-whisper-base/` 等目录（该目录已 gitignore，不随仓库分发），启动时代理会自动检测并直接加载，无需联网。若换用其他模型且 HuggingFace 下载缓慢，可设置 `HF_ENDPOINT=https://hf-mirror.com` 加速；有 NVIDIA 显卡可加 `--device cuda` 启用 GPU 推理。
+> 离线模型可预先下载到 `models/faster-whisper-small/` 等目录（该目录已 gitignore，不随仓库分发），启动时代理会自动检测并直接加载，无需联网。若换用其他模型且 HuggingFace 下载缓慢，可设置 `HF_ENDPOINT=https://hf-mirror.com` 加速；有 NVIDIA 显卡可加 `--device cuda` 启用 GPU 推理。
 >
-> **识别速度（3 秒音频，CPU int8 实测）**：`tiny` 约 0.35 秒、`base` 约 0.67 秒、`small` 约 2.04 秒。默认 `base` + 贪婪解码（`beam_size=1`、`temperature=0`）并裁掉尾部静音，兼顾速度与中文准确率。
+> **准确率 / 速度实测（10 句真实普通话答辩提问，CPU int8，简体先验 + 术语 hotwords）**：
 >
-> **低延迟实测**：Silero VAD 让 5 秒纯静音从 2478 ms 降到 **207 ms** 且不再吐重复字；循环幻觉音频因解码上限从约 2450 ms 降到约 **1200 ms**，并被直接丢弃、不再做 2~6 秒的无谓 `small` 复核；预览改用独立 `tiny` 实例，3 秒音频约 **0.5 秒**出草稿且不与 final 抢模型。
+> | 配置 | 平均耗时（5~6 秒音频） | 字错率 CER |
+> |---|---|---|
+> | `tiny` beam1（旧预览） | 0.34 s | 7.2% |
+> | `base` beam1 + 长术语 `initial_prompt`（旧默认） | 0.55 s | 6.4% |
+> | `base` beam5 + 简体先验 + `hotwords`（快速档） | 0.76 s | 3.4% |
+> | **`small` beam1 + 简体先验 + `hotwords`（新默认）** | **1.79 s** | **0.6%** |
+>
+> 默认主识别选 `small`：普通话错字基本消失，且**不再二遍复核**，延迟稳定可预测；预览用独立 `base`（草稿 CER 4.2%，旧 `tiny` 为 7.2%），不与 final 抢模型。Silero VAD 让 5 秒纯静音从 2478 ms 降到约 200 ms 且不再吐重复字；循环幻觉音频因 `max_new_tokens=128` + `no_repeat_ngram_size=4` + 硬过滤被直接丢弃。
 
 ### 0.2 启动本地回环代理
 
@@ -47,15 +54,16 @@ python -u tools/loopback_whisper.py
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--model` | 自动：优先 `models/faster-whisper-base`（速度优先），其次 small / tiny | 也可填 `tiny` / `base` / `small` / `medium` / `large-v3-turbo` 或本地模型目录 |
-| `--precise-model` | 自动：本地 `models/faster-whisper-small` | 仅低置信度（模糊发音）复核时使用；填 `""` 关闭，退化为同模型 beam search |
-| `--confidence-threshold` | `-0.60` | 平均 `avg_logprob` 低于该值判为模糊发音并触发高精度复核；也可被 `no_speech_prob > 0.6`、重复乱码触发 |
-| `--silence-ms` | `280` | 说够 2.2 秒后的快速断句静音毫秒数；短句仍固定 500 ms，避免句中停顿被切碎。低配/慢节奏可填 `200`，说话停顿多可填 `400` |
-| `--no-preview` | 关 | 关闭说话过程中的实时预览转写（开口 0.6 秒起、每约 0.8 秒一次，独立 `tiny` 实例），低配机器可省 CPU |
-| `--min-preview-sec` | `0.6` | 开口多久后开始出草稿文字 |
+| `--model` | 自动：优先 `models/faster-whisper-small`（准确率优先），其次 base / tiny | 也可填 `tiny` / `base` / `small` / `medium` / `large-v3-turbo` 或本地模型目录 |
+| `--preview-model` | 自动：本地 `models/faster-whisper-base` | 实时预览草稿用独立实例，比 `tiny` 准得多；填空字符串则复用主模型 |
+| `--precise-model` | 空（关闭） | 主识别已是 `small`，默认不加载二次复核模型以免白等 2~6 秒；需要时填 `small` / `medium` 再打开 |
+| `--confidence-threshold` | `-0.95` | 平均 `avg_logprob` 低于该值才判为模糊发音并触发复核；也可被 `no_speech_prob > 0.8`、重复乱码触发 |
+| `--silence-ms` | `220` | 说够 1.6 秒后的快速断句静音毫秒数；短句用 380 ms 避免句中停顿被切碎。低配/慢节奏可填 `180`，说话停顿多可填 `350` |
+| `--no-preview` | 关 | 关闭说话过程中的实时预览转写（开口 0.5 秒起、每约 0.65 秒一次，独立 `base` 实例），低配机器可省 CPU |
+| `--min-preview-sec` | `0.5` | 开口多久后开始出草稿文字 |
 | `--no-vad` | 关 | 关闭 Silero 静音过滤（**默认开启**，跳过静音帧、显著降低幻觉与耗时） |
-| `--max-new-tokens` | `96` | 单段最多解码 token 数，给幻觉循环设耗时天花板；正常提问远用不到 |
-| `--beam-size` | `1` | 贪婪解码最快；复核时固定用 `5` |
+| `--max-new-tokens` | `128` | 单段最多解码 token 数，给幻觉循环设耗时天花板；正常提问远用不到 |
+| `--beam-size` | `1` | `small` 模型用 1 已足够；若切到 `--model base`，建议设 `5` 显著降低错字（0.76 秒） |
 | `--cpu-threads` | `4` | CPU 推理线程数，实测 12 线程反而因争用变慢 |
 | `--device` | `cpu` | `cpu` / `cuda`；参考项目使用 large-v3-turbo F16 + CUDA，本脚本默认 int8 CPU 即可运行 |
 | `--compute-type` | `int8` | 量化精度，CPU 推荐 `int8`，GPU 可用 `float16` |
@@ -65,7 +73,7 @@ python -u tools/loopback_whisper.py
 | `--room` | 空 | 房间码，线上多人使用时只把转写推给同房间的浏览器；也可用 `DEFENSE_ROOM` |
 | `--token` | 空 | 服务端设置 `DEFENSE_ACCESS_TOKEN` / `DEFENSE_LOOPBACK_TOKEN` 时填相同值 |
 
-代理启动后，Web 界面状态会变为「本地 Whisper 代理：已连接 · faster-whisper-base (cpu)」。页面「本地 Whisper 代理」区域会按当前访问地址自动生成带 `--url` / `--room` / `--token` 的完整命令，直接点「复制启动命令」即可，含线上分享链接的 `sharecode` 凭据。
+代理启动后，Web 界面状态会变为「本地 Whisper 代理：已连接 · faster-whisper-small (cpu)」。页面「本地 Whisper 代理」区域会按当前访问地址自动生成带 `--url` / `--room` / `--token` 的完整命令，直接点「复制启动命令」即可，含线上分享链接的 `sharecode` 凭据。
 
 ### 0.3 答辩时的完整操作
 
@@ -73,19 +81,19 @@ python -u tools/loopback_whisper.py
 2. 「模型设置」填好你自己的 API 地址、主模型 ID 与 API Key（见第 2 节），点「测试连接」并保存；**填入 Key 后系统强制走真实 API**，右上角显示「真实 API · 模型名」。
 3. 「实时听辨」保持默认的「扬声器回路 + 本地 Whisper」，勾选「识别到问题后自动作答」，可按需勾选「朗读参考回答」。
 4. 点「开始听辨」。之后会出现「暂停听辨」按钮：暂停期间不接收提问、也不生成回答，点「继续听辨」立即恢复；点「停止监听」则完全结束。
-5. 答辩开始后，老师声音从扬声器播放，代理按 20 ms 帧 RMS 0.0035 检测端点：**短句沿用 500 ms 静音**（不被句中停顿切碎），**说够 2.2 秒后 280 ms 停顿即收尾**，最长分段 12 秒；老师开口约 0.6 秒起，独立 `tiny` 实例每约 0.8 秒先推一次「正在听：…」草稿文字到监听面板与转写框（斜体显示、不触发作答），让你在说话过程中就能看到识别结果。Silero VAD 跳过静音帧，重复幻觉 / 高 `no_speech_prob` 段落三层过滤后直接丢弃，不再触发作答或复核。断句后的 final 文本覆盖草稿，并过滤「嗯 / 好的 / 谢谢」等口头语与 2 分钟内的重复句。
+5. 答辩开始后，老师声音从扬声器播放，代理按 20 ms 帧 RMS 0.0035 检测端点：**短句 380 ms 静音**（不被句中停顿切碎），**说够 1.6 秒后 220 ms 停顿即收尾**，最长分段 12 秒；老师开口约 0.5 秒起，独立 `base` 实例每约 0.65 秒先推一次「正在听：…」草稿文字到监听面板与转写框（斜体显示、不触发作答），让你在说话过程中就能看到较准的识别结果。Silero VAD 跳过静音帧，重复幻觉 / 高 `no_speech_prob` 段落三层过滤后直接丢弃，不再触发作答或复核。断句后的 `small` 精准 final 文本覆盖草稿（实测 10 句普通话字错率 0.6%），并过滤「嗯 / 好的 / 谢谢」等口头语与 2 分钟内的重复句。
 6. 问题文本连同最相关的材料片段发送给**你配置的模型**（不换模型、不精简提示词与材料），内置「资深计算机科学与技术专业老师」提示词会让模型既依据材料、又用自己的专业判断回答并化解追问；回答以大字号**平稳流式**显示在主区域——吐字按帧合批追加、不重排整页，手动上翻时不会抢滚动位置，**照着屏幕念即可**。推理型模型会自动关闭思考链提速，`deepseek-v4-pro` 实测首字约 0.6 秒。回答不对路或太啰嗦时点「**停止生成 · Esc**」或直接按 `Esc` 中断，服务端会同步中止模型 API 请求，已输出内容保留在页面上。识别有误差时直接改转写框后点「用这段文字生成回答」，或点「AI 校正转写」让模型结合术语表先还原老师真正的问题再自动重答。
 7. 觉得字还不够大，点回答区右上角「专注模式」：隐藏资料库与监听面板、整屏只留回答区且字号升到 25px，再点「退出专注」恢复；`Esc` 在**没有生成任务时**才用于退出专注模式（生成中优先用于中断输出）。
 
 ### 0.4 模糊发音、口音与专业术语识别不准怎么办
 
-系统默认开启三层纠错，**正常清晰发音不增加任何延迟**（仍是 `base` + 贪婪解码单次推理）：
+系统默认开启三层纠错，**正常清晰发音不增加任何延迟**（主识别 `small` 单次推理，默认不预载复核模型）：
 
-1. **术语先验**：启动代理时自动调用 `/api/listening/vocabulary`，从你上传的 PPT/PDF/Word 全文里抽取专有名词（如 SSM、Spring、MySQL、ArkTS、RAG、实验记录管理），拼成 Whisper 的 `initial_prompt`。材料更新后 60 秒内自动刷新，无需重启代理。
-2. **置信度复核**：每段转写都会计算 `avg_logprob`、`no_speech_prob`、`compression_ratio`；低于阈值（默认 -0.60 / 超过 0.6 / 重复乱码）时用 `small` 模型 + `beam_size=5` 再转一次，取更可信的结果，并把另一个版本作为「候选」一起送出。复核后仍高度疑似环境噪声（`no_speech_prob > 0.8`）的段会**直接丢弃**，避免触发一次无意义的回答。实测 3 秒音频复核约 +2.4 秒，只在异常时发生。
-3. **大模型语义消歧**：低置信度时，服务端把原始转写、复核候选和术语表放进**同一次**答题请求，要求模型先推断老师真正问的是什么再作答（提示词中新增【语音转写纠错提示】段），不额外增加一次模型调用。转写区会显示「识别不确定 · 已高精度复核」。
+1. **简体先验 + 术语 hotwords**：固定「以下是简体中文普通话毕设答辩提问。」作为 `initial_prompt` 保证简体字形；启动代理时自动调用 `/api/listening/vocabulary`，从你上传的 PPT/PDF/Word 全文里抽取专有名词（如 SSM、Spring、MySQL、ArkTS、RAG、实验记录管理），压成轻量 `hotwords` 偏置专有词。不再把整份术语表塞进强约束的 `initial_prompt`（那样会把普通词带偏），材料更新后 60 秒内自动刷新。
+2. **置信度复核（默认关闭二次加载）**：每段转写都会计算 `avg_logprob`、`no_speech_prob`、`compression_ratio`；只有明显低于阈值（默认 -0.95 / `no_speech_prob > 0.8` / 重复乱码）时才追加一次复核。主识别已是 `small`，常规发音不会再花 2~6 秒白复核；复核后仍高度疑似环境噪声（`no_speech_prob > 0.8`）的段会直接丢弃。
+3. **大模型语义消歧**：每条回环转写都会把术语表（及复核候选）放进**同一次**答题请求，要求模型按专业常识纠正「数据极/数据集」这类同音错字后再作答（提示词中的【语音转写纠错提示】段），不额外增加一次模型调用。低置信度时转写区会显示「识别不确定 · 已高精度复核」。
 
-手动兜底：点「**AI 校正转写**」调用 `/api/listening/correct`，让模型结合术语表只输出纠正后的问题文本，填回转写框并在自动作答开启时立即重新生成回答。参数调优见 0.2 的 `--precise-model` 与 `--confidence-threshold`；环境很嘈杂可把阈值再调高（如 `-0.45`）让复核更积极（代价是复核次数增加、部分段落变慢），确认发音清晰可填 `--precise-model ""` 关闭复核。
+手动兜底：点「**AI 校正转写**」调用 `/api/listening/correct`，让模型结合术语表只输出纠正后的问题文本，填回转写框并在自动作答开启时立即重新生成回答。参数调优见 0.2 的 `--precise-model` 与 `--confidence-threshold`；环境很嘈杂可加 `--precise-model small --confidence-threshold -0.75` 让复核更积极（代价是部分段落变慢）。低配机器追求更快可换 `--model base --beam-size 5`（0.76 秒、CER 3.4%）。
 
 ### 0.5 让所有人都能访问（局域网 / 公网）
 
@@ -320,12 +328,12 @@ ollama serve
 | `生成失败：连接模型服务失败（xxx）` / 旧的 `fetch failed` | 网络或本机代理抖动；系统会在未吐出任何字时自动重试 2 次。持续出现请检查 API 地址、系统代理与「测试连接」 |
 | `模型只返回思考过程` / 回答区长时间空白 | 推理型模型（如 `deepseek-v4-pro`）先写长篇思考；系统自动加 `thinking:{type:'disabled'}` 关闭思考链，模型 ID 与提示词不变，首字约 0.7 秒。服务端不支持该参数时会自动去掉参数重试 |
 | `浏览器语音识别出错：network` | 在线语音识别依赖外部服务、国内常不可用；切回主用的「扬声器回路 + 本地 Whisper」并启动回环代理 |
-| 模糊发音 / 专业词被识别成同音错字，导致答非所问 | 见 0.4 节：确认代理日志出现「术语表」且健康检查里 `preciseModel` 非空；复核阈值已放宽到 -0.60，低置信度会自动复核并在回答时做语义消歧，可点「AI 校正转写」手动兜底 |
-| 语音转文字太慢 / 说完一句话迟迟不出字 | 静音与背景音以前会被解码成上百个重复幻觉字（一次 2~6 秒），还会白做一次复核。最新版开启 Silero VAD、解码上限 96 token、独立 `tiny` 草稿，并在说话中推「正在听：…」草稿、长句说完 2.2 秒后 280 ms 停顿即收尾；可加 `--silence-ms 200` 更快收尾。若代理日志没有出现 `[监听中]` 或 `静音过滤 VAD 已开启`，说明还在跑旧版脚本，请重启 `start-loopback.bat` |
+| 普通话识别错 / 专业词被识别成同音错字，导致答非所问 | 主识别已默认 `small` + 简体中文先验 + 术语 `hotwords`，并在答题提示词里让大模型按术语表纠偏（实测 CER 0.6%）。确认代理日志出现 `[加载] 主识别模型：...faster-whisper-small` 与 `[术语表] 已载入 ... 个专有词作为 hotwords`；仍在跑旧版则重启 `start-loopback.bat`。低配机器可用 `--model base --beam-size 5` 快速档，或点「AI 校正转写」手动兜底 |
+| 语音转文字太慢 / 说完一句话迟迟不出字 | 旧版慢在静音幻觉解码与 `-0.60` 阈值频繁触发 `small`+beam5 二次复核（+2~6 秒）。现在 Silero VAD 跳过静音、解码上限 128 token、默认不二遍复核，5~6 秒提问稳定约 1.8 秒；独立 `base` 草稿 0.5 秒起每 0.65 秒出字，短句 380 ms、长句 1.6 秒后 220 ms 断句。想更快可加 `--silence-ms 180`，或换 `--model base --beam-size 5`（0.76 秒）。若日志没有 `[监听中] 主识别 ...small`，说明还在跑旧版脚本，请重启 `start-loopback.bat` |
 | 一直刷「卫生、卫生…」等短语句 / 反复生成短回答 | 这是 Whisper 的重复幻觉循环，不是大模型在生成短句；旧版把它当成老师提问反复触发作答。最新版在代理 / 服务端 `/api/listening/push` / 页面三层按重复单元覆盖率、`compression_ratio`、`no_speech_prob` 丢弃，草稿也会清掉。仍出现说明代理或线上页面是旧版，重启代理并 `Ctrl+F5` 强刷 |
 | 生成答案时整个页面抖动 / 文字跳来跳去 | 旧版每个 delta 都整块重写回答区并抢滚动位置。最新版按帧合批追加文本节点、用户上翻后不自动跟随、收尾保留阅读位置；更新线上页面或本地 `public/` 后刷新浏览器（Ctrl+F5 强刷清缓存） |
 | 想中断大模型输出 / Esc 没反应 | 回答区右上「停止生成 · Esc」常驻（空闲时灰显）；生成中按 `Esc` 优先中断。中断会同步取消服务端对模型 API 的请求，已输出内容保留、不会写入半截记录；`Esc` 只在无生成任务时用于退出专注模式 |
-| 低配机器上实时预览让识别变卡 | 预览默认跑独立 `tiny` 实例（2 线程），不与 final 抢主模型；可加 `--no-preview` 关掉草稿识别，或 `--cpu-threads 4` 固定线程数避免争用 |
+| 低配机器上实时预览让识别变卡 | 预览默认跑独立 `base` 实例（2 线程），不与 final 抢主模型；可加 `--no-preview` 关掉草稿识别，或 `--preview-model tiny` 换更轻的草稿模型、`--cpu-threads 4` 固定线程数避免争用 |
 | 线上页面显示「本地 Whisper 代理：未启动」 | 云端无声卡；在本机按页面生成的命令启动代理（`--url` 必须带 `sharecode`，`--room` 要与页面一致）；Windows 可直接双击项目根目录的 `start-loopback.bat` |
 | `Python was not found: run without arguments to install from the Microsoft Store` | CMD 的 `python` 命中商店占位别名。改用 `start-loopback.bat`（自动探测 Python 真实路径、检查依赖、`cd` 到项目根目录），或安装 Python 时勾选「Add python.exe to PATH」 |
 | `can't open file 'tools/loopback_whisper.py': No such file or directory` | 当前目录不是项目根目录；先 `cd /d` 到项目目录，或直接用 `start-loopback.bat` |

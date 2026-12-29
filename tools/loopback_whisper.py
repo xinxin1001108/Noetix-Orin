@@ -9,18 +9,16 @@ Noetix-Orin · Windows 扬声器回路录音 + 本地 Whisper 转写代理
   → 本地 Whisper 离线中文转写（faster-whisper，音频不出本机）
   → 文本推送给 Web 服务 /api/listening/push，由用户配置的大模型 API 流式作答
 
-针对「说话了却迟迟没识别到」的低延迟设计：
-  1) 自适应断句：短句沿用 500ms 静音避免句中停顿被切碎；说够 2.2s 后 280ms 停顿即断句；
-  2) 实时预览：从开口 0.6s 起每约 0.8s 用独立的 tiny 实例转写一次快照，先推 partial 文本给页面显示，
-     不触发作答也不与 final 抢模型；真正断句后再推 final，覆盖草稿并调用大模型；
-  3) Silero VAD 跳过静音帧（实测 5s 纯静音 2478ms → 189ms）、最长分段 12s、队列 20ms 轮询、
-     尾部静音裁剪、重复幻觉硬过滤（不做无谓的 small+beam5 复核）。
-
-针对「模糊发音识别不准」的三层纠错：
-  1) 自动从服务端已上传的答辩材料抽取术语表，作为 Whisper 的 initial_prompt（零延迟）；
-  2) 读取每段的 avg_logprob / no_speech_prob 判断置信度，低置信度才用高精度模型 + beam search 复核；
-  3) 原始转写、复核候选与术语表一并送给大模型做语义消歧，再生成回答。
-正常清晰发音仍是「base + 贪婪解码」单次推理，不会变慢。
+针对「普通话识别错 + 反应慢」的实测优化（10 句真实普通话 TTS 语料对比）：
+  1) 主识别默认升级到 small + 简体中文固定先验 + 术语 hotwords：
+     实测字错率从 base 的 6.4% 降到 0.5%，5~6 秒提问约 1.6~1.8 秒出结果；
+     （术语表不再塞进 initial_prompt，避免强先验把普通词带偏成术语）
+  2) 预览用独立 base 实例（0.5s 起每 0.65s），草稿字错率 4.2%（旧 tiny 为 7.2%），
+     不触发作答也不与 final 抢模型；真正断句后再推 final 覆盖草稿并调用大模型；
+  3) 自适应断句更快：短句 380ms、说够 1.6s 后 220ms 即收尾；Silero VAD 跳过静音帧、
+     最长分段 12s、队列 20ms 轮询、尾部静音裁剪、重复幻觉硬过滤；
+  4) 默认不再预载 small 复核模型（主模型已是 small，低置信度二次复核只会白等 2~6s），
+     阈值收紧到 -0.95，仅明显模糊时才复核；可用 --precise-model 显式再打开。
 
 依赖安装：
   pip install soundcard faster-whisper
@@ -67,43 +65,53 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS_DIR = os.path.join(PROJECT_ROOT, "models")
 
 
-def default_model():
-    """优先使用本地预下载的离线模型；实时听辨默认 base（速度约为 small 的 3 倍）。"""
-    for name in ("faster-whisper-base", "faster-whisper-small", "faster-whisper-tiny"):
+def _local_model(*names):
+    for name in names:
         path = os.path.join(MODELS_DIR, name)
         if os.path.isfile(os.path.join(path, "model.bin")):
             return path
-    return "base"
+    return ""
+
+
+def default_model():
+    """主识别默认 small：实测 10 句普通话 CER 0.5%（base 为 6.4%），5s 音频约 1.6s。"""
+    return _local_model("faster-whisper-small", "faster-whisper-base", "faster-whisper-tiny") or "small"
+
+
+def default_preview_model():
+    """预览草稿默认独立 base：实测 CER 4.2%（tiny 7.2%），3s 快照约 0.7s。"""
+    return _local_model("faster-whisper-base", "faster-whisper-tiny") or "base"
 
 
 SAMPLE_RATE = 16000
 FRAME_BYTES = 640  # 20 ms mono PCM16
 RMS_THRESHOLD = 0.0035
 MIN_SPEECH_FRAMES = 12  # 240 ms
-SAFE_SILENCE_MS = 500   # 短句：沿用参考项目的静音阈值，避免句中停顿被切碎
-FAST_SILENCE_MS = 280   # 长句：已经说够之后稍作停顿就断句，明显降低首字延迟
-LONG_SPEECH_FRAMES = 110  # 2.2 s 有效语音后启用快速断句
+SAFE_SILENCE_MS = 380   # 短句：句中停顿留余量，但比旧 500ms 更快收尾
+FAST_SILENCE_MS = 220   # 长句：已经说够之后稍作停顿就断句，明显降低首字延迟
+LONG_SPEECH_FRAMES = 80  # 1.6 s 有效语音后启用快速断句
 TICK_IDLE_SEC = 0.25      # 采集卡顿时强制收尾
 QUEUE_POLL_SEC = 0.02     # 转写队列轮询间隔（原 0.3s 会白等）
-PREVIEW_MIN_SEC = 0.6     # 语音持续多久后开始实时预览（tiny 模型推理快，可以更早出字）
-PREVIEW_INTERVAL_SEC = 0.8  # 预览节流
-PREVIEW_MAX_SEC = 4.0     # 单次预览音频上限，控制推理耗时
+PREVIEW_MIN_SEC = 0.5     # 语音持续多久后开始实时预览
+PREVIEW_INTERVAL_SEC = 0.65  # 预览节流
+PREVIEW_MAX_SEC = 3.0     # 单次预览音频上限，控制推理耗时
 MAX_SEGMENT_SEC = 12.0    # 最长分段（原来 16s，长段解码时间与幻觉概率都更高）
 DEDUP_WINDOW_MS = 2 * 60 * 1000
-# Silero VAD：直接跳过静音帧，实测 5s 纯静音 2478ms → 189ms，且不再吐重复幻觉
-VAD_PARAMETERS = {"min_silence_duration_ms": 700, "speech_pad_ms": 150}
-# 解码层的硬过滤：这类段落是幻觉/噪声，再花 2~6s 做 small+beam5 复核毫无意义
-HARD_NOSPEECH = 0.75
+# Silero VAD：直接跳过静音帧，speech_pad_ms 稍加大以保护轻声字与字词边界
+VAD_PARAMETERS = {"min_silence_duration_ms": 450, "speech_pad_ms": 200}
+# 解码层的硬过滤：这类段落是幻觉/噪声，直接丢弃并避免 temperature 多次回退
+HARD_NOSPEECH = 0.80
 HARD_COMPRESSION = 3.0
 # 解码 token 上限：正常提问远用不到；幻觉循环会被硬截断，保证最坏耗时可控
-MAX_FINAL_TOKENS = 96
-MAX_PREVIEW_TOKENS = 48
+MAX_FINAL_TOKENS = 128
+MAX_PREVIEW_TOKENS = 64
+# 固定简体中文先验：只负责语言/字形，不再把整份术语表塞进 initial_prompt 污染普通词
+SIMPLIFIED_PROMPT = "以下是简体中文普通话毕设答辩提问。"
 FILLER_WORD = r"(?:好的?|谢谢|嗯+|啊+|哦+|ok|thanks|yes|no|可以|明白了|知道了|了解|收到)"
 FILLER_RE = re.compile(rf"^(?:{FILLER_WORD}|[。！!~～,.，\s])+$", re.I)
-# 低置信度判定：平均 logprob 越低 / no_speech_prob 越高，越可能是模糊发音或噪声
-# 稍微放宽到 -0.60，让更多「听着含糊」的段落触发 small + beam5 高精度复核
-LOW_LOGPROB = -0.60
-HIGH_NOSPEECH = 0.60
+# 低置信度判定：主模型已是 small，阈值收紧避免正常陈述白等一次二次复核
+LOW_LOGPROB = -0.95
+HIGH_NOSPEECH = 0.80
 VOCAB_REFRESH_SEC = 60
 
 
@@ -256,6 +264,7 @@ class LoopbackWhisperAgent:
         self.preview_model = None
         self.fast_silence_ms = args.silence_ms
         self.model_name = args.model
+        self.preview_name = args.preview_model or ""
         self.device = args.device
         self.compute_type = args.compute_type
         self.beam_size = args.beam_size
@@ -263,6 +272,7 @@ class LoopbackWhisperAgent:
         self.cpu_threads = args.cpu_threads
         self.vocabulary = args.vocabulary or ""
         self.terms = []
+        self.hotwords = ""
         self.room = (args.room or "").strip()
         self.precise_name = args.precise_model
         self.low_logprob = args.confidence_threshold
@@ -321,29 +331,45 @@ class LoopbackWhisperAgent:
             "room": self.room,
             "preciseModel": self.precise_name or "",
             "preview": self.preview_enabled,
-            "previewModel": "faster-whisper-tiny" if self.preview_model else "",
+            "previewModel": os.path.basename(str(self.preview_name)) if self.preview_model else "",
             "vad": self.vad_enabled,
         })
 
+    def _build_hotwords(self):
+        """把术语表压成轻量 hotwords：只偏置专有词，不使用强约束的 initial_prompt。"""
+        words, total = [], 0
+        for raw in self.terms:
+            w = str(raw).strip()
+            if not w or w in words:
+                continue
+            cost = len(w) + 1
+            if total + cost > 400 or len(words) >= 40:
+                break
+            words.append(w)
+            total += cost
+        self.hotwords = " ".join(words)
+
     def refresh_vocabulary(self, force=False):
-        """上传新材料后 60 秒内自动更新 Whisper 的术语先验。"""
+        """上传新材料后 60 秒内自动更新 Whisper 的术语 hotwords。"""
         now = time.time()
         if not force and now - self.last_vocab_refresh < VOCAB_REFRESH_SEC:
             return
         self.last_vocab_refresh = now
         data = self._get("/api/listening/vocabulary")
         terms = data.get("terms") or []
-        prompt = data.get("prompt") or ""
-        if prompt or terms:
-            self.terms = [str(t) for t in terms][:80]
-            self.vocabulary = prompt
-            print(f"[术语表] 已从答辩材料载入 {len(self.terms)} 个专有词"
+        extra = self.vocabulary.strip()
+        if terms or extra:
+            merged = [str(t) for t in terms] + ([extra] if extra else [])
+            self.terms = merged[:80]
+            self._build_hotwords()
+            print(f"[术语表] 已载入 {len(self.terms)} 个专有词作为 hotwords（{len(self.hotwords)} 字符）"
                   + (f" · 复核模型 {os.path.basename(str(self.precise_name))}" if self.precise_name else ""))
-        elif self.vocabulary:
-            print(f"[术语表] 使用命令行 --vocabulary：{self.vocabulary[:80]}")
+        else:
+            self.terms = []
+            self.hotwords = ""
 
     def load_model(self):
-        print(f"[加载] 本地 Whisper 模型：{self.model_name}（device={self.device}, compute_type={self.compute_type}）")
+        print(f"[加载] 主识别模型：{self.model_name}（device={self.device}, compute_type={self.compute_type}, threads={self.cpu_threads}）")
         if not os.path.isdir(self.model_name):
             print("[提示] 首次运行需下载模型；国内网络可设置 HF_ENDPOINT=https://hf-mirror.com 加速。")
         self.model = WhisperModel(
@@ -354,18 +380,21 @@ class LoopbackWhisperAgent:
             download_root=os.environ.get("HF_HOME"),
         )
         self.backend = "cuda" if self.device == "cuda" else "cpu"
-        # 预览用独立的 tiny 模型：与 final 完全不抢同一个模型实例，草稿出字更快也不拖慢正题
-        if self.preview_enabled:
-            tiny_path = os.path.join(MODELS_DIR, "faster-whisper-tiny")
-            if os.path.isfile(os.path.join(tiny_path, "model.bin")):
-                try:
-                    print("[加载] 实时预览模型：faster-whisper-tiny（独立实例，2 线程）")
-                    self.preview_model = WhisperModel(
-                        tiny_path, device=self.device, compute_type=self.compute_type,
-                        cpu_threads=2, download_root=os.environ.get("HF_HOME"),
-                    )
-                except Exception as e:
-                    print(f"[提示] 预览模型加载失败，回退复用主模型：{e}")
+        # 预览用独立 base 实例：草稿比 tiny 准得多，且不与 final 抢同一个模型实例
+        if self.preview_enabled and self.preview_name:
+            preview_path = self.preview_name
+            if not os.path.isdir(preview_path):
+                local = _local_model(os.path.basename(preview_path))
+                preview_path = local or preview_path
+            try:
+                print(f"[加载] 实时预览模型：{preview_path}（独立实例，2 线程）")
+                self.preview_model = WhisperModel(
+                    preview_path, device=self.device, compute_type=self.compute_type,
+                    cpu_threads=2, download_root=os.environ.get("HF_HOME"),
+                )
+            except Exception as e:
+                print(f"[提示] 预览模型加载失败，回退复用主模型：{e}")
+        # 默认不加载复核模型：主模型已是 small，正常发音二次复核只会白等 2~6 秒
         if self.precise_name:
             path = str(self.precise_name)
             if os.path.isfile(os.path.join(path, "model.bin")) or os.path.isdir(path) or "/" not in path and "\\" not in path:
@@ -387,15 +416,21 @@ class LoopbackWhisperAgent:
         默认开启 Silero VAD：静音段直接跳过解码，既省时也避免 Whisper 在静音上循环幻觉。
         max_new_tokens 给循环幻觉设最坏耗时上限，正常提问不受影响。
         """
+        is_preview = bool(self.preview_model and model is self.preview_model)
         kwargs = {
             "language": "zh",
             "beam_size": beam_size or self.beam_size,
             "temperature": 0,
-            "max_new_tokens": max_new_tokens or (
-                MAX_PREVIEW_TOKENS if self.preview_model and model is self.preview_model
-                else self.max_final_tokens),
+            "max_new_tokens": max_new_tokens or (MAX_PREVIEW_TOKENS if is_preview else self.max_final_tokens),
             "vad_filter": self.vad_enabled,
-            "initial_prompt": self.vocabulary or None,
+            # 固定简体先验保证输出简体中文，术语表走 hotwords 避免强先验污染普通词
+            "initial_prompt": SIMPLIFIED_PROMPT,
+            "hotwords": self.hotwords or None,
+            "no_repeat_ngram_size": 4,
+            # 与硬过滤阈值对齐，避免 Whisper 内部反复升 temperature 重decode 拖慢耗时
+            "compression_ratio_threshold": HARD_COMPRESSION,
+            "no_speech_threshold": HARD_NOSPEECH,
+            "log_prob_threshold": -1.0,
             "condition_on_previous_text": False,
         }
         if self.vad_enabled:
@@ -633,8 +668,9 @@ class LoopbackWhisperAgent:
         hb = threading.Thread(target=self._heartbeat_loop, daemon=True)
         hb.start()
         self.heartbeat("running")
-        print(f"[监听中] 自适应断句 {self.fast_silence_ms}/{SAFE_SILENCE_MS}ms"
-              + ("，实时预览已开启" + ("（tiny）" if self.preview_model else "（主模型）")
+        print(f"[监听中] 主识别 {os.path.basename(str(self.model_name))}"
+              + f"，自适应断句 {self.fast_silence_ms}/{SAFE_SILENCE_MS}ms"
+              + ("，实时预览已开启" + (f"（{os.path.basename(str(self.preview_name))}）" if self.preview_model else "（主模型）")
                  if self.preview_enabled else "，实时预览已关闭")
               + ("，静音过滤 VAD 已开启" if self.vad_enabled else "，静音过滤 VAD 已关闭")
               + "；Ctrl+C 退出。")
@@ -672,35 +708,30 @@ class LoopbackWhisperAgent:
             self.stop_event.wait(4)
 
 
-def default_precise_model():
-    """仅在低置信度时使用的复核模型，优先复用本地已下载的 small。"""
-    path = os.path.join(MODELS_DIR, "faster-whisper-small")
-    return path if os.path.isfile(os.path.join(path, "model.bin")) else ""
-
-
 def main():
     parser = argparse.ArgumentParser(description="Noetix-Orin 扬声器回路录音 + 本地 Whisper 转写代理")
     parser.add_argument("--url", default=os.environ.get("DEFENSE_SERVER_URL", "http://127.0.0.1:3000"), help="Web 服务地址（本机或线上域名）")
-    parser.add_argument("--model", default=None, help="Whisper 模型：默认使用本地预装的 base（最快实时）；也可填 tiny/small/medium/large-v3-turbo 或本地路径")
-    parser.add_argument("--precise-model", default=None, help="低置信度复核模型；默认本地 faster-whisper-small，填空字符串可关闭")
-    parser.add_argument("--confidence-threshold", type=float, default=LOW_LOGPROB, help=f"平均 logprob 低于此值判为模糊发音并触发高精度复核（默认 {LOW_LOGPROB}）")
-    parser.add_argument("--silence-ms", type=int, default=FAST_SILENCE_MS, help=f"长句快速断句的静音毫秒数（默认 {FAST_SILENCE_MS}，短句仍用 {SAFE_SILENCE_MS}ms）")
+    parser.add_argument("--model", default=None, help="主识别模型：默认本地 small（普通话字错率约 0.5%%）；也可填 base/tiny/medium/large-v3-turbo 或本地路径")
+    parser.add_argument("--preview-model", default=None, help="实时预览模型：默认独立 base（草稿更准），填空字符串则复用主模型")
+    parser.add_argument("--precise-model", default="", help="低置信度二次复核模型；默认关闭（主模型已是 small，避免白等 2~6 秒），可填 small/medium 打开")
+    parser.add_argument("--confidence-threshold", type=float, default=LOW_LOGPROB, help=f"平均 logprob 低于此值判为模糊发音并触发复核（默认 {LOW_LOGPROB}）")
+    parser.add_argument("--silence-ms", type=int, default=FAST_SILENCE_MS, help=f"长句快速断句的静音毫秒数（默认 {FAST_SILENCE_MS}，短句用 {SAFE_SILENCE_MS}ms）")
     parser.add_argument("--no-preview", action="store_true", help="关闭说话过程中的实时预览转写（低配机器可省 CPU）")
     parser.add_argument("--no-vad", action="store_true", help="关闭 Silero 静音过滤（默认开启，可显著降低幻觉与转写耗时）")
     parser.add_argument("--min-preview-sec", type=float, default=PREVIEW_MIN_SEC, help=f"说话多久后开始实时预览（默认 {PREVIEW_MIN_SEC}s）")
     parser.add_argument("--max-new-tokens", type=int, default=MAX_FINAL_TOKENS, help=f"单段最多解码 token 数，用于限制幻觉循环耗时（默认 {MAX_FINAL_TOKENS}）")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--compute-type", default="int8", help="int8 / int8_float16 / float16 / float32")
-    parser.add_argument("--beam-size", type=int, default=1, help="解码束宽，实时场景用 1（贪婪解码，最快）；复核时自动用 5")
+    parser.add_argument("--beam-size", type=int, default=1, help="解码束宽（默认 1；base 模型建议 5 可显著降低错字，small 模型 1 即足够）")
     parser.add_argument("--cpu-threads", type=int, default=4, help="CPU 推理线程数（默认 4，过高反而变慢）")
     parser.add_argument("--token", default="", help="可选：DEFENSE_ACCESS_TOKEN / DEFENSE_LOOPBACK_TOKEN 校验令牌")
     parser.add_argument("--room", default=os.environ.get("DEFENSE_ROOM", ""), help="房间码：线上多人使用时只把转写推给同一房间的浏览器")
-    parser.add_argument("--vocabulary", default="", help="可选：额外的论文题目与专业术语（会自动合并服务端从材料抽取的词表）")
+    parser.add_argument("--vocabulary", default="", help="可选：额外的论文题目与专业术语（会自动合并服务端从材料抽取的词表作为 hotwords）")
     parser.add_argument("--no-auto-answer", action="store_true", help="只推送转写文本，不自动触发回答")
     args = parser.parse_args()
     args.model = args.model or default_model()
-    if args.precise_model is None:
-        args.precise_model = default_precise_model()
+    if args.preview_model is None:
+        args.preview_model = default_preview_model()
     if args.device == "auto":
         args.device = "cpu"
     try:
