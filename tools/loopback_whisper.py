@@ -107,6 +107,7 @@ MAX_FINAL_TOKENS = 128
 MAX_PREVIEW_TOKENS = 64
 # 固定简体中文先验：只负责语言/字形，不再把整份术语表塞进 initial_prompt 污染普通词
 SIMPLIFIED_PROMPT = "以下是简体中文普通话毕设答辩提问。"
+PROMPT_LEAK_RE = re.compile(r"(?:简体中文普通话|以下是.*?(?:答辩|提问)|毕设答辩提问)", re.I)
 FILLER_WORD = r"(?:好的?|谢谢|嗯+|啊+|哦+|ok|thanks|yes|no|可以|明白了|知道了|了解|收到)"
 FILLER_RE = re.compile(rf"^(?:{FILLER_WORD}|[。！!~～,.，\s])+$", re.I)
 # 低置信度判定：主模型已是 small，阈值收紧避免正常陈述白等一次二次复核
@@ -144,7 +145,19 @@ def repetition_info(text):
 
 
 def is_repetition_loop(text):
-    return repetition_info(text)["loop"]
+    if repetition_info(text)["loop"]:
+        return True
+    compact = re.sub(r"\s+", "", text or "")
+    for size in range(1, 9):
+        for i in range(0, max(0, len(compact) - size * 4 + 1)):
+            unit = compact[i:i + size]
+            if unit and len(unit) <= 4 and compact.count(unit) >= 4:
+                return True
+    return False
+
+
+def is_prompt_leak(text):
+    return bool(PROMPT_LEAK_RE.search(str(text or "")))
 
 
 def frame_rms(frame_bytes):
@@ -424,7 +437,9 @@ class LoopbackWhisperAgent:
             "max_new_tokens": max_new_tokens or (MAX_PREVIEW_TOKENS if is_preview else self.max_final_tokens),
             "vad_filter": self.vad_enabled,
             # 固定简体先验保证输出简体中文，术语表走 hotwords 避免强先验污染普通词
-            "initial_prompt": SIMPLIFIED_PROMPT,
+            # 整句提示词不能作为 initial_prompt：低质量音频时 Whisper 会把它原样输出。
+            # 专业术语只通过 hotwords 传入，避免产生「以下是简体中文普通话…」伪转写。
+            "initial_prompt": None,
             "hotwords": self.hotwords or None,
             "no_repeat_ngram_size": 4,
             # 与硬过滤阈值对齐，避免 Whisper 内部反复升 temperature 重decode 拖慢耗时
@@ -507,7 +522,7 @@ class LoopbackWhisperAgent:
         if not text:
             return None
         # 硬过滤：重复幻觉 / 明显的非语音噪声直接丢弃，不做 2~6s 的无谓复核
-        if is_repetition_loop(text) or ratio > HARD_COMPRESSION or nospeech > HARD_NOSPEECH:
+        if is_prompt_leak(text) or is_repetition_loop(text) or ratio > HARD_COMPRESSION or nospeech > HARD_NOSPEECH:
             print(f"[过滤] 重复幻觉或背景噪声，未推送（cr={ratio:.1f}, ns={nospeech:.2f}）")
             return None
         low = self.is_low_confidence(text, logprob, nospeech, ratio, self.low_logprob)
@@ -520,7 +535,7 @@ class LoopbackWhisperAgent:
                 model=self.precise_model or self.model,
                 beam_size=5 if self.precise_model else max(5, self.beam_size),
             )
-            if alt and (is_repetition_loop(alt) or alt_ratio > HARD_COMPRESSION):
+            if alt and (is_prompt_leak(alt) or is_repetition_loop(alt) or alt_ratio > HARD_COMPRESSION):
                 alt = ""  # 复核结果同样是循环幻觉，不参与消歧
             if alt and alt != text:
                 candidates.append(alt)

@@ -12,7 +12,7 @@ const { streamAnswer, streamChat, testConnection, MODE_META } = require('./lib/l
 const { buildVocabulary } = require('./lib/vocabulary');
 const { transcribeAudio } = require('./lib/asr');
 const { buildVisionMessages, VISION_MODE_LABEL } = require('./lib/vision');
-const { isRepetitionLoop } = require('./lib/repetition');
+const { isRepetitionLoop, isPromptLeak } = require('./lib/repetition');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -218,7 +218,7 @@ app.post('/api/listening/partial', (req, res) => {
   }
   const raw = String(req.body?.text || '').trim().slice(0, 500);
   // 重复幻觉草稿不显示：Whisper 在静音/背景音上会循环吐同一短语
-  const clean = isRepetitionLoop(raw) ? '' : raw;
+  const clean = (isPromptLeak(raw) || isRepetitionLoop(raw)) ? '' : raw;
   const room = roomOf(req);
   const payload = { text: clean, at: new Date().toISOString() };
   let clients = broadcastListening('partial', payload, room);
@@ -236,8 +236,8 @@ app.post('/api/listening/push', (req, res) => {
     return res.status(400).json({ error: '转写文本为空或超过 1000 字。' });
   }
   // 服务端兜底：即使换用旧版回环代理，重复幻觉也不会被当成老师提问去触发大模型作答
-  if (isRepetitionLoop(clean)) {
-    return res.json({ ok: true, filtered: 'repetition-loop', room: roomOf(req) });
+  if (isPromptLeak(clean) || isRepetitionLoop(clean)) {
+    return res.json({ ok: true, filtered: isPromptLeak(clean) ? 'prompt-leak' : 'repetition-loop', room: roomOf(req) });
   }
   const room = roomOf(req);
   const { confidence = 'high', candidates = [], terms = [], avgLogprob, preciseUsed = false } = req.body || {};

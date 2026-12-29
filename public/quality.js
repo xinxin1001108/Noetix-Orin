@@ -47,7 +47,19 @@
   }
 
   function isRepetitionLoop(text) {
-    return repetitionInfo(text).loop;
+    if (repetitionInfo(text).loop) return true;
+    var compact = String(text == null ? '' : text).replace(/\s+/g, '');
+    for (var size = 1; size <= 8; size++) {
+      for (var i = 0; i + size * 4 <= compact.length; i++) {
+        var unit = compact.slice(i, i + size);
+        if (unit && unit.length <= 4 && compact.split(unit).length - 1 >= 4) return true;
+      }
+    }
+    return false;
+  }
+
+  function isPromptLeak(text) {
+    return /(?:简体中文普通话|以下是.*?(?:答辩|提问)|毕设答辩提问)/i.test(String(text == null ? '' : text));
   }
 
   var FILLER_RE = /^(?:好的?|谢谢|嗯+|啊+|哦+|ok|thanks|yes|no|可以|明白了|知道了|了解|收到|[。！!~～、,，.。;；:：\s])+$/i;
@@ -56,13 +68,14 @@
   function isLowValueTranscript(text) {
     var raw = String(text == null ? '' : text).trim();
     if (!raw || FILLER_RE.test(raw)) return true;
-    return isRepetitionLoop(raw);
+    return isPromptLeak(raw) || isRepetitionLoop(raw);
   }
 
   return {
     normalizeText: normalizeText,
     repetitionInfo: repetitionInfo,
     isRepetitionLoop: isRepetitionLoop,
+    isPromptLeak: isPromptLeak,
     isLowValueTranscript: isLowValueTranscript,
   };
 });
