@@ -25,6 +25,8 @@
 | 模糊发音三层纠错 | ① 自动从上传材料抽取专有词表作为 Whisper `initial_prompt`（零延迟）；② 低置信度（平均 logprob < -0.75 / no_speech_prob > 0.6）才启用 `small` 模型 + beam search 复核；③ 原始转写、复核候选与词表一并交给大模型做语义消歧。附「AI 校正转写」按钮。清晰发音仍是一次 `base` 推理，不减速 |
 | 本机 / 局域网 / 公网多人使用 | 服务监听 `0.0.0.0`，支持 `PUBLIC_URL`、可选访问口令 `DEFENSE_ACCESS_TOKEN` 与**房间码隔离**（`?room=`），线上每人只看自己房间的转写与回答；页面按当前地址自动生成回环代理启动命令、自动保留分享凭据 |
 | 大字号回答区 + 专注模式 | 主回答区 20px 大字号；点「专注模式」整屏只留回答区（25px），按 Esc 退出，适合答辩现场照念 |
+| 一键截屏识图 | `Alt+S` 或点「一键截屏识图」，把屏幕上的**题目 / 代码 / 白板**直接交给多模态模型读图并流式给出参考答案；截图自动压成 ≤1600px JPEG，单次调用出答案，不换模型、不精简材料与提示词；回答区可看本次截屏预览 |
+| 桌面悬浮窗 + 录屏隐身 | `start-window.bat` 一键启动 Electron 悬浮窗：无边框拖动、边缘任意缩放、置顶、透明度可调、尺寸位置自动记忆；默认开启「录屏隐身」，窗口从录屏/截图捕获中完全排除 |
 | 演示模式 | 仅当未配置 API Key 时生效，使用本地模板生成内容并明确标注「未调用 API」 |
 
 ---
@@ -97,6 +99,39 @@ room=abc123
 
 ---
 
+## 一键截屏识图
+
+答辩时老师可能直接把题目、代码片段、算法白板或结果表格投到屏幕上，来不及转述给麦克风。这时按 **`Alt+S`**（或点右上角「一键截屏识图」/ 回答区「截屏识图」），系统抓当前屏幕一帧，交给多模态模型读图，**一次调用直接流式给出可照念的参考答案**，并写入演练记录。
+
+配置（只多一步）：
+
+1. 打开「模型设置」，在 **识图模型 ID** 填一个支持图片的模型，如 `qwen-vl-max` / `qwen-vl-plus`、`gpt-4o` / `gpt-4o-mini`、`glm-4v`、或本地 Ollama 的视觉模型；留空则回落到主模型（纯文本模型会返回「不支持图片」类错误）。
+2. API 地址需与识图模型同属一家、且兼容 OpenAI `image_url` 多模态消息；API Key 沿用同一个。
+3. 老师若有口头补充（如「看第二问」），可写进转写框，会作为补充说明一并发出。
+
+实现要点：前端把截图压成最长边 1600px 的 JPEG（通常 < 500 KB），服务端 `/api/vision` 复用内置「资深计科老师」提示词 + 截屏专项要求 + 页/节级材料摘录，用 `image_url` data URL 发给识图模型；多模态请求自动去掉 `response_format`，其余用户设置（temperature、tokens、提示词）完全沿用。桌面壳走 `desktopCapturer` 无弹窗直接取屏，普通浏览器走 `getDisplayMedia`（首次需选择「整个屏幕」并允许一次）。
+
+## 桌面悬浮窗（拖动 / 缩放 / 置顶 / 透明度 / 录屏隐身）
+
+**双击项目根目录的 `start-window.bat`** 即可（首次会自动安装 Electron，需 Node.js ≥ 18；之后直接启动）。窗口加载的就是线上分享地址（读取 `proxy.conf` 的 `url` / `room`，与本机回环代理保持同一房间）。
+
+| 能力 | 操作 |
+|---|---|
+| 拖动 | 按住窗口顶部「Noetix-Orin 悬浮窗」控制条拖动 |
+| 任意缩放 | 拖动窗口四边 / 四角，最小 420×360 |
+| 置顶 | 控制条「置顶」开关（默认开，压在全屏 PPT 之上） |
+| 透明度 | 控制条透明度滑块 30%–100%（默认 96%），文字仍清晰可读 |
+| 尺寸自动记忆 | 位置、宽高、透明度、置顶与隐身状态写入 `desktop/window-state.json`，下次启动自动恢复；换分辨率时自动收敛回可见区域 |
+| 一键截屏 | `Alt+S` 全局快捷键，焦点不在窗口上也能用 |
+| 临时隐藏 / 显示 | `Alt+H`，录屏前可整窗藏起来 |
+| 录屏隐身 | 控制条「录屏隐身」开关（默认开）：Windows 10 2004+ 下窗口从录屏、截图、共享屏幕的画面中**完全移除**，自己屏幕上看得见、别人录到的画面里没有 |
+
+隐身原理是 Electron 的 `setContentProtection(true)` → Windows `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`；旧版 Windows 表现为一块黑窗口。截屏识图时会强制临时开启，保证截到的题目图里不含工具自己。**注意**：普通浏览器打开的网页做不到排除录屏，只有桌面悬浮窗有这个能力；不同录屏软件实现不同，正式答辩前建议先试录 5 秒确认。
+
+可选配置：`desktop/window.conf` 写 `url=https://...` 可覆盖窗口打开的页面；也可用环境变量 `DEFENSE_WINDOW_URL`。相关排错见 [docs/CONFIGURATION.md](docs/CONFIGURATION.md)。
+
+---
+
 ## 上线与多人使用
 
 `localhost` 只是开发预览地址。服务本身监听 `0.0.0.0`，因此有三种使用范围：
@@ -160,8 +195,11 @@ ThesisDefenseAssistant/
 │  ├─ prompts.js                 # 内置答辩教练系统提示词与 6 种任务提示词
 │  ├─ llm.js                     # OpenAI 兼容 SSE 客户端 + 演示模式生成器
 │  ├─ vocabulary.js              # 从答辩材料抽取专有词表（Whisper 先验 + 语义纠错）
+│  ├─ vision.js                  # 截屏识图：多模态 image_url 消息构造与截图校验
 │  └─ store.js                   # 设置、文档与历史记录的本地 JSON 持久化
 ├─ public/                       # 零构建前端（实时听辨工作台 index.html / styles.css / app.js / listening.js）
+├─ desktop/                      # Electron 悬浮窗（main.js / preload.js / window-state.json 运行时生成）
+├─ start-window.bat              # Windows 一键启动桌面悬浮窗（首次自动装 Electron）
 ├─ tools/loopback_whisper.py     # Windows WASAPI 扬声器回路采集 + 本地 Whisper 转写代理
 ├─ docs/CONFIGURATION.md         # 详细配置指南（回环代理、服务商、密钥、Ollama、排错）
 ├─ samples/                      # 可直接上传测试的 PPTX / DOCX / PDF 示例材料
@@ -189,6 +227,10 @@ npm test
 - **`无法将 start-loopback.bat 项识别为 cmdlet...` / `CommandNotFoundException`**：在 PowerShell 里运行需写成 `.\start-loopback.bat`（PowerShell 不从当前目录加载命令）；`.\` 前缀在 CMD 里同样可用。
 - **`error: argument --url: expected one argument`**：旧版脚本把 `--url` 误当成位置参数。更新到最新版的 `start-loopback.bat`，参数会原样透传；也可直接双击用 `proxy.conf` 默认值。
 - **在没有 `models/` 的目录（如发布副本 `Noetix-Orin-Online`）运行**：脚本能启动但 Whisper 会联网下载模型。请到**项目根目录**（含 `models/` 与 `proxy.conf`）双击运行。
+- **截屏识图提示「截屏识图需要真实多模态 API」**：当前未填 API Key；先在「模型设置」填 Key，并把「识图模型 ID」设为支持图片的模型。
+- **识图返回 400 / 模型不支持图片**：主模型（如 `deepseek-v4-pro`）是纯文本模型，留空识图 ID 时会回落到它。请填 `qwen-vl-max` / `gpt-4o` / `glm-4v` 等，且 API 地址要与识图模型同服务商。
+- **普通浏览器按 Alt+S 每次都要选共享内容**：浏览器安全限制，改用桌面悬浮窗 `start-window.bat`，由 `desktopCapturer` 无弹窗直接取屏。
+- **`start-window.bat` 首次启动较慢**：只在第一次自动安装 Electron（走国内镜像）；之后秒开。若失败，先确认已装 Node.js ≥ 18 并能运行 `npm -v`。
 
 ## 识别准确率（模糊发音三层纠错）
 
@@ -206,6 +248,8 @@ npm test
 - 只有在关闭演示模式发起问答时，与问题相关的材料摘录才会发送到你自己填写的模型服务。
 - 扬声器回路采集与 Whisper 转写全部在**本机完成**，音频不会离开本机，也不写入磁盘；只有转写后的文字与相关材料摘录会在你关闭演示模式发起回答时发送到你配置的模型 API。
 - 若切到麦克风 / 标签页音频的「API 转写」模式，音频片段会发送到你配置的 OpenAI 兼容转写接口；浏览器实时识别则使用 Chrome / Edge 内置识别。
+- 按 `Alt+S` 截屏时，**当前屏幕画面**会压成 JPEG 随请求发送到你配置的多模态模型服务；截图只在内存里流转、不落盘，回答区显示的是临时预览。请勿在屏幕上有敏感信息时截屏。
+- 「录屏隐身」只在 Windows 10 2004+ 的桌面悬浮窗生效；普通浏览器网页、部分使用特殊捕获方式的录屏软件或远程桌面场景不受此保证，正式使用前请自行试录确认。
 - 旧版二进制 `.doc` / `.ppt` 请先另存为 `.docx` / `.pptx`；扫描版图片 PDF 需先做 OCR，否则无法提取文字。
 - 系统提示词继承参考项目的答题规范：第一人称「我」、数字优先、不虚构经历/数据、引用标注来源；实际答辩前仍建议人工核对所有关键结论。
 

@@ -7,6 +7,8 @@
  */
 
 const $ = (id) => document.getElementById(id);
+// 由 Electron 悬浮窗 preload 注入；普通浏览器中为 null
+const desktop = window.desktopAPI || null;
 
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname);
 const urlRoom = new URLSearchParams(location.search).get('room');
@@ -38,6 +40,7 @@ const state = {
   paused: false,
   listener: null,
   lastAsr: null,
+  capturing: false,
 };
 
 function toast(message, isError = false) {
@@ -117,6 +120,7 @@ async function api(url, options = {}) {
 async function init() {
   bindEvents();
   initListening();
+  initWindowBar();
   await Promise.all([loadSettings(), loadDocs(), loadHealth()]);
   refreshAccessUI();
 }
@@ -272,6 +276,32 @@ async function viewDoc(id) {
 }
 
 // ---------- 真实大模型流式回答 ----------
+/** 通用 SSE 解析：/api/chat 与 /api/vision 共用，按 event 名分发。 */
+async function consumeSSE(res, handlers = {}) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf8');
+  let buffer = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const blocks = buffer.split('\n\n');
+    buffer = blocks.pop() || '';
+    for (const block of blocks) {
+      let event = 'message';
+      let data = '';
+      for (const line of block.split('\n')) {
+        if (line.startsWith('event:')) event = line.slice(6).trim();
+        else if (line.startsWith('data:')) data += line.slice(5).trim();
+      }
+      if (!data) continue;
+      let payload;
+      try { payload = JSON.parse(data); } catch (_) { continue; }
+      if (handlers[event]) handlers[event](payload);
+    }
+  }
+}
+
 function setGenerating(flag) {
   state.generating = flag;
   $('stopBtn').hidden = !flag;
@@ -319,6 +349,7 @@ async function generate(question) {
   const controller = new AbortController();
   state.abortController = controller;
   setGenerating(true);
+  $('answerModeBadge').textContent = '实时听辨';
   $('answerQuestion').hidden = !q;
   $('answerQuestion').textContent = q ? `老师提问：${q}` : '';
   setAnswerText('', '连接中…');
@@ -335,39 +366,22 @@ async function generate(question) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `服务错误（${res.status}）`);
     }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder('utf8');
-    let buffer = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const blocks = buffer.split('\n\n');
-      buffer = blocks.pop() || '';
-      for (const block of blocks) {
-        let event = 'message';
-        let data = '';
-        for (const line of block.split('\n')) {
-          if (line.startsWith('event:')) event = line.slice(6).trim();
-          else if (line.startsWith('data:')) data += line.slice(5).trim();
-        }
-        if (!data) continue;
-        let payload;
-        try { payload = JSON.parse(data); } catch (_) { continue; }
-        if (event === 'meta') {
-          $('answerModelTag').textContent = payload.model;
-          renderSources(payload.excerpts);
-          if (payload.demoMode) setListenStatus('警告：当前为演示模式，未调用真实 API', 'error');
-        } else if (event === 'delta') {
-          full += payload.content || '';
-          setAnswerText(full);
-          $('answerBody').scrollTop = $('answerBody').scrollHeight;
-        } else if (event === 'error') {
-          toast(payload.message || '生成失败', true);
-          if (!full) setAnswerText(`> 生成失败：${payload.message}`, '');
-        }
-      }
-    }
+    await consumeSSE(res, {
+      meta: (payload) => {
+        $('answerModelTag').textContent = payload.model;
+        renderSources(payload.excerpts);
+        if (payload.demoMode) setListenStatus('警告：当前为演示模式，未调用真实 API', 'error');
+      },
+      delta: (payload) => {
+        full += payload.content || '';
+        setAnswerText(full);
+        $('answerBody').scrollTop = $('answerBody').scrollHeight;
+      },
+      error: (payload) => {
+        toast(payload.message || '生成失败', true);
+        if (!full) setAnswerText(`> 生成失败：${payload.message}`, '');
+      },
+    });
     if (full) {
       state.lastAnswerText = full;
       $('answerBody').scrollTop = 0;
@@ -645,6 +659,178 @@ function togglePause() {
   setListenStatus(state.paused ? '已暂停听辨：不再接收提问，也不会生成回答' : '已继续听辨，等待老师说话…', state.paused ? '' : 'live');
 }
 
+// ---------- 一键截屏识图 ----------
+/** 把截图压到 ≤1600px 的 JPEG，控制请求体积，保证首字延迟。 */
+function compressImage(dataUrl, maxEdge = 1600, quality = 0.82) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth, img.naturalHeight));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      } catch (err) { reject(new Error(`截图压缩失败：${err.message}`)); }
+    };
+    img.onerror = () => reject(new Error('截图内容读取失败，请重试。'));
+    img.src = dataUrl;
+  });
+}
+
+/** 普通浏览器环境：用 getDisplayMedia 取一帧，抓帧瞬间隐藏自身页面。 */
+async function captureScreenViaBrowser() {
+  if (!navigator.mediaDevices?.getDisplayMedia) {
+    throw new Error('当前环境不支持屏幕捕获：请用桌面悬浮窗（start-window.bat）或 Chrome / Edge 打开。');
+  }
+  const stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 1 }, audio: false });
+  const track = stream.getVideoTracks()[0];
+  const video = document.createElement('video');
+  video.srcObject = stream;
+  video.muted = true;
+  try {
+    await video.play();
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    document.body.classList.add('capture-hide');
+    await new Promise((r) => setTimeout(r, 140));
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth || 1280;
+    canvas.height = video.videoHeight || 720;
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/png');
+  } finally {
+    document.body.classList.remove('capture-hide');
+    try { track.stop(); } catch (_) { /* ignore */ }
+    video.srcObject = null;
+  }
+}
+
+function renderCapturePreview(image) {
+  $('captureThumb').src = image;
+  $('capturePreview').hidden = false;
+  $('captureMeta').textContent = '已交给多模态模型读图';
+}
+
+/** 与 generate 共用回答区：一次多模态调用、流式吐字、写历史。 */
+async function generateFromScreenshot(image) {
+  // 老师口头补充（如「看第二问」）可写在转写框里，一起交给模型
+  const note = $('transcriptInput').value.trim().slice(0, 500);
+  if (state.generating) state.abortController?.abort();
+  const controller = new AbortController();
+  state.abortController = controller;
+  setGenerating(true);
+  $('answerModeBadge').textContent = '截屏识图';
+  $('answerQuestion').hidden = true;
+  renderCapturePreview(image);
+  setAnswerText('', '读图中…');
+  renderSources([]);
+  let full = '';
+  try {
+    const res = await fetch('/api/vision', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ image, note, documentIds: Array.from(state.selected) }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `服务错误（${res.status}）`);
+    }
+    await consumeSSE(res, {
+      meta: (payload) => {
+        $('answerModelTag').textContent = payload.model;
+        renderSources(payload.excerpts);
+        $('captureMeta').textContent = `${payload.modeLabel || '截屏识图'} · ${payload.model}`;
+      },
+      delta: (payload) => {
+        full += payload.content || '';
+        setAnswerText(full);
+        $('answerBody').scrollTop = $('answerBody').scrollHeight;
+      },
+      error: (payload) => {
+        toast(payload.message || '识图失败', true);
+        if (!full) setAnswerText(`> 识图失败：${payload.message}`, '');
+      },
+    });
+    if (full) {
+      state.lastAnswerText = full;
+      $('answerBody').scrollTop = 0;
+      if ($('speakAnswerToggle').checked) speakText(full);
+    }
+  } catch (err) {
+    if (err.name !== 'AbortError') {
+      toast(err.message, true);
+      if (!full) setAnswerText(`> 请求失败：${err.message}`, '');
+    }
+  } finally {
+    setGenerating(false);
+    state.abortController = null;
+  }
+}
+
+async function captureScreenshot() {
+  if (state.capturing) return;
+  state.capturing = true;
+  $('screenshotBtn').disabled = true;
+  $('screenshotBtnInline').disabled = true;
+  try {
+    // 桌面壳用 desktopCapturer 直接取屏（无弹窗、且窗口已从录屏捕获中排除）；
+    // 普通浏览器退回 getDisplayMedia。
+    const raw = desktop ? await desktop.captureScreen() : await captureScreenViaBrowser();
+    if (!raw) throw new Error('没有取到屏幕画面，请重试。');
+    const image = await compressImage(raw);
+    await generateFromScreenshot(image);
+  } catch (err) {
+    if (err?.name === 'NotAllowedError' || /取消|Permission denied/i.test(err?.message || '')) {
+      toast('已取消截屏');
+    } else {
+      toast(err.message || '截屏失败', true);
+    }
+  } finally {
+    state.capturing = false;
+    $('screenshotBtn').disabled = false;
+    $('screenshotBtnInline').disabled = false;
+  }
+}
+
+// ---------- 桌面悬浮窗控制条 ----------
+async function initWindowBar() {
+  if (!desktop) return;
+  $('windowBar').hidden = false;
+  document.body.classList.add('desktop-window');
+  let st = {};
+  try { st = await desktop.getState() || {}; } catch (_) { /* 用默认值 */ }
+  const opacity = Math.round((Number(st.opacity) || 0.96) * 100);
+  $('winAlwaysOnTop').checked = st.alwaysOnTop !== false;
+  $('winStealth').checked = st.stealth !== false;
+  $('winOpacity').value = opacity;
+  $('winOpacityVal').textContent = `${opacity}%`;
+  document.body.classList.toggle('stealth-off', st.stealth === false);
+
+  $('winAlwaysOnTop').addEventListener('change', (e) => desktop.setAlwaysOnTop(e.target.checked));
+  $('winStealth').addEventListener('change', (e) => {
+    desktop.setStealth(e.target.checked);
+    document.body.classList.toggle('stealth-off', !e.target.checked);
+  });
+  $('winOpacity').addEventListener('input', (e) => {
+    const value = Number(e.target.value);
+    $('winOpacityVal').textContent = `${value}%`;
+    desktop.setOpacity(value / 100);
+  });
+  $('winMinimize').addEventListener('click', () => desktop.minimize());
+  $('winClose').addEventListener('click', () => desktop.close());
+  // 主进程注册的全局 Alt+S：即使焦点不在窗口上也能截屏
+  desktop.onCaptureShortcut(() => captureScreenshot());
+  desktop.onStealthChange((on) => {
+    $('winStealth').checked = Boolean(on);
+    document.body.classList.toggle('stealth-off', !on);
+  });
+}
+
 // ---------- 事件绑定 ----------
 function bindEvents() {
   const dz = $('dropzone');
@@ -760,9 +946,20 @@ function bindEvents() {
   $('listenStartBtn').addEventListener('click', toggleListening);
   $('pauseListenBtn').addEventListener('click', togglePause);
   $('focusModeBtn').addEventListener('click', () => toggleFocusMode());
+  $('screenshotBtn').addEventListener('click', captureScreenshot);
+  $('screenshotBtnInline').addEventListener('click', captureScreenshot);
+  $('clearCaptureBtn').addEventListener('click', () => {
+    $('capturePreview').hidden = true;
+    $('captureThumb').removeAttribute('src');
+  });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && document.body.classList.contains('focus-mode') && $('settingsModal').hidden) {
       toggleFocusMode(false);
+    }
+    // 网页内快捷键；桌面壳另有全局快捷键，见 initWindowBar()
+    if (e.altKey && !e.ctrlKey && (e.key === 's' || e.key === 'S')) {
+      e.preventDefault();
+      captureScreenshot();
     }
   });
   $('copyLoopbackCmdBtn').addEventListener('click', async () => {

@@ -7,3 +7,4 @@ __pycache__/
 *.pyc
 models/
 proxy.conf
+desktop/window-state.json
